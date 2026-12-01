@@ -76,6 +76,26 @@ const TEMPLATES = {
     id: () => env.msg91.bookingTemplateId,
     envVar: 'MSG91_BOOKING_TEMPLATE_ID',
   },
+  // ABHI_CABS_BOOKING_CANCELLATION_CONFIRMATION
+  BOOKING_CANCELLED: {
+    id: () => env.msg91.cancellationTemplateId,
+    envVar: 'MSG91_CANCELLATION_TEMPLATE_ID',
+  },
+  // ABHI_CABS_NEW_BOOKING_ALERT_ADMIN
+  ADMIN_NEW_BOOKING: {
+    id: () => env.msg91.adminNewBookingTemplateId,
+    envVar: 'MSG91_ADMIN_NEW_BOOKING_TEMPLATE_ID',
+  },
+  // ABHI_CABS_BOOKING_UPDATE_NOTIFICATION
+  BOOKING_UPDATED: {
+    id: () => env.msg91.bookingUpdateTemplateId,
+    envVar: 'MSG91_BOOKING_UPDATE_TEMPLATE_ID',
+  },
+  // ABHI_CABS_DRIVER_CONFIRMED
+  DRIVER_CONFIRMED: {
+    id: () => env.msg91.driverConfirmedTemplateId,
+    envVar: 'MSG91_DRIVER_CONFIRMED_TEMPLATE_ID',
+  },
 };
 
 /**
@@ -123,7 +143,7 @@ function maskPhone(raw) {
  * the masked log line — is written once, here.
  *
  * @param {object} p
- * @param {'LOGIN'|'BOOKING_CONFIRMED'} p.kind  selects the DLT template
+ * @param {string} p.kind  a key of TEMPLATES above — selects the DLT template
  * @param {string} p.phone                       any format; normalised here
  * @param {object} p.vars                        the template's variables, BY
  *                                               THE TEMPLATE'S OWN NAMES

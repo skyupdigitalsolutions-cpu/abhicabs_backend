@@ -10,6 +10,8 @@
  *   booking.confirmed  -> notifications: booking confirmed to the customer
  *   allocation.made    -> notifications: driver assigned
  *   booking.cancelled  -> notifications: cancellation (+ refund line)
+ *   booking.created    -> notifications: new-booking alert to admin numbers
+ *   booking.vehicle_changed -> notifications: booking update to the customer
  *   payment.received   -> payments: post-capture side-effects
  *
  * One-way and fire-and-forget: an enqueue failure is logged, never thrown, so a
@@ -56,6 +58,14 @@ function wire() {
       to: null,
     });
 
+    // ABHI_CABS_NEW_BOOKING_ALERT_ADMIN — to the admin numbers, once per
+    // booking (runOnce key notif:ADMIN_NEW_BOOKING:<bookingId>).
+    add(QUEUE.NOTIFICATIONS, 'admin-new-booking', {
+      type: 'ADMIN_NEW_BOOKING',
+      bookingId: p.bookingId,
+      to: null,
+    });
+
     /*
      * The confirmation EMAIL, deliberately behind the push and the SMS.
      *
@@ -94,7 +104,29 @@ function wire() {
       type: 'DRIVER_ASSIGNED',
       bookingId: p.bookingId,
       to: p.customerPhone || null,
-      extra: { vehicle: p.vehicleId || '' },
+      // One driver SMS per allocation, not per booking: a re-assignment after
+      // a release is new news for the rider; a redelivered job is not.
+      dedupeKey: p.allocationId || null,
+      extra: { vehicle: p.vehicleId || '', allocationId: p.allocationId || null },
+    });
+  });
+
+  /*
+   * ABHI_CABS_BOOKING_UPDATE_NOTIFICATION. A vehicle-class change or a fare
+   * edit — the booking modifications the backend supports. Emitted by
+   * bookingVehicle.service only after its transaction commits.
+   *
+   * dedupeKey is the event's own timestamp: each real change gets its own
+   * SMS; BullMQ redelivering the same job does not. (The HTTP routes are
+   * idempotency-keyed too, so a double-tapped button emits once.)
+   */
+  bus.on(EVENTS.BOOKING_VEHICLE_CHANGED, (p) => {
+    add(QUEUE.NOTIFICATIONS, 'booking-updated', {
+      type: 'BOOKING_UPDATED',
+      bookingId: p.bookingId,
+      to: null,
+      dedupeKey: p.at || null,
+      extra: { update: { from: p.from, to: p.to, total: p.total != null ? String(p.total) : null } },
     });
   });
 

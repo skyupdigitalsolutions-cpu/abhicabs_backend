@@ -21,6 +21,7 @@ const { runOnce } = require('./runOnce');
 const notifyProvider = require('../services/providers/notify.provider');
 const pushService = require('../services/push.service');
 const emailService = require('../services/email.service');
+const smsTemplateVars = require('../services/smsTemplateVars');
 
 /** Message templates by notification type. Params fill the template. */
 /* ---------------- formatting for reminder copy ---------------- */
@@ -290,17 +291,110 @@ const TEMPLATES = {
       amount: emailService.formatAmount(b.finalFare ?? b.estimatedFare),
     }),
   },
+  /*
+   * ABHI_CABS_DRIVER_CONFIRMED. Sent once per ALLOCATION (dedupeKey =
+   * allocationId), so a booking that is released and assigned again tells the
+   * rider about the new driver, while a redelivered job still sends once.
+   * The driver, phone and car are loaded from that allocation (loadAssignment).
+   */
   DRIVER_ASSIGNED: {
-    channel: 'whatsapp',
+    channel: 'sms',
     template: 'driver_assigned',
-    render: (b) => ({ bookingNumber: b.bookingNumber, vehicle: b.vehicle || '' }),
+    load: loadAssignment,
+    render: (b) => ({
+      bookingNumber: b.bookingNumber,
+      vehicle: b.vehicle || '',
+      ...smsBlock(smsTemplateVars.driverConfirmed(b)),
+    }),
   },
+  // ABHI_CABS_BOOKING_CANCELLATION_CONFIRMATION — after the cancel commits.
   BOOKING_CANCELLED: {
     channel: 'sms',
     template: 'booking_cancelled',
-    render: (b) => ({ bookingNumber: b.bookingNumber, refund: b.refund || '0.00' }),
+    render: (b) => ({
+      bookingNumber: b.bookingNumber,
+      refund: b.refund || '0.00',
+      ...smsBlock(smsTemplateVars.cancellation(b)),
+    }),
+  },
+  /*
+   * ABHI_CABS_NEW_BOOKING_ALERT_ADMIN — to MSG91_ADMIN_ALERT_PHONES, not to the
+   * rider (audience: 'admins'). No push: PUSH has no entry for it, so the
+   * rider's devices are never touched by this type.
+   */
+  ADMIN_NEW_BOOKING: {
+    channel: 'sms',
+    template: 'admin_new_booking',
+    audience: 'admins',
+    render: (b) => ({
+      bookingNumber: b.bookingNumber,
+      ...smsBlock(smsTemplateVars.adminNewBooking(b)),
+    }),
+  },
+  /*
+   * ABHI_CABS_BOOKING_UPDATE_NOTIFICATION — after a vehicle-class change or a
+   * fare edit commits (BOOKING_VEHICLE_CHANGED). One per change: dedupeKey is
+   * the event's timestamp, so two genuine edits send two texts and a
+   * redelivered job sends one. No push here: bookingVehicle.service already
+   * pushes the rider for this change itself.
+   */
+  BOOKING_UPDATED: {
+    channel: 'sms',
+    template: 'booking_updated',
+    render: (b) => ({
+      bookingNumber: b.bookingNumber,
+      ...smsBlock(smsTemplateVars.bookingUpdate(b)),
+    }),
   },
 };
+
+/**
+ * A builder result -> the params the notify provider reads. `sms` stays null
+ * when the variables could not be built, and the provider then refuses to
+ * send (status SKIPPED) rather than send ##var## placeholders.
+ */
+function smsBlock(result) {
+  return {
+    sms: result.vars || null,
+    smsError: result.error || null,
+    smsCompacted: result.compacted && result.compacted.length ? result.compacted : undefined,
+  };
+}
+
+/**
+ * The driver, their phone and the car for ABHI_CABS_DRIVER_CONFIRMED.
+ *
+ * From the allocation the event names. An allocation made with no driver
+ * means the vehicle's own regular driver takes the trip (as the admin panel
+ * says when the driver field is left empty), so that driver is used.
+ */
+async function loadAssignment(tx, booking, data) {
+  const allocationId = data.extra?.allocationId || data.dedupeKey || null;
+  const allocation = await tx.allocation.findFirst({
+    where: allocationId ? { id: allocationId } : { bookingId: data.bookingId, status: 'ACTIVE' },
+    orderBy: { createdAt: 'desc' },
+    select: {
+      vehicle: {
+        select: {
+          registrationNumber: true,
+          makeModel: true,
+          drivers: { select: { user: { select: { name: true, phone: true } } }, take: 1 },
+        },
+      },
+      driver: { select: { user: { select: { name: true, phone: true } } } },
+    },
+  });
+  if (!allocation) return { assignment: null };
+  const driverUser = allocation.driver?.user || allocation.vehicle?.drivers?.[0]?.user || null;
+  return {
+    assignment: {
+      driverName: driverUser?.name || null,
+      driverPhone: driverUser?.phone || null,
+      vehicleModel: allocation.vehicle?.makeModel || null,
+      registrationNumber: allocation.vehicle?.registrationNumber || null,
+    },
+  };
+}
 
 /** Push (FCM) copy by notification type — title/body shown in the tray. */
 const PUSH = {
@@ -523,7 +617,10 @@ async function handle(job) {
 
   // Dedupe key: one notification of a given type per booking. A redelivered job
   // with the same key is a no-op.
-  const key = `notif:${type}:${bookingId}`;
+  //
+  // dedupeKey narrows it for types that can legitimately happen more than once
+  // per booking: one driver SMS per allocation, one update SMS per change.
+  const key = `notif:${type}:${bookingId}${job.data.dedupeKey ? `:${job.data.dedupeKey}` : ''}`;
 
   const outcome = await runOnce(
     key,
@@ -551,10 +648,21 @@ async function handle(job) {
           finalFare: true,
           customerId: true,
           guestPhone: true,
-          customer: { select: { user: { select: { phone: true } } } },
+          // Variable 1 of the four newer DLT templates is "booking id +
+          // customer name".
+          guestName: true,
+          customer: { select: { user: { select: { phone: true, name: true } } } },
         },
       });
       if (!booking) throw new Error(`[notification] booking ${bookingId} not found`);
+
+      // The class's display name ("Swift Dzire CNG") for the SMS copy, and
+      // anything a type needs beyond the booking (the driver's allocation).
+      const catalog = await tx.vehicleCatalog.findUnique({
+        where: { key: booking.vehicleClass },
+        select: { name: true },
+      });
+      const loaded = tpl.load ? await tpl.load(tx, booking, job.data) : {};
 
       /*
        * THE PHONE IS RESOLVED HERE, NOT TAKEN FROM THE JOB.
@@ -577,7 +685,7 @@ async function handle(job) {
         to: phone,
         channel: tpl.channel,
         template: tpl.template,
-        params: tpl.render({ ...booking, ...extra }),
+        params: tpl.render({ ...booking, vehicleName: catalog?.name || null, ...loaded, ...extra }),
         recordedAt: new Date().toISOString(),
       };
     },
@@ -606,19 +714,44 @@ async function handle(job) {
   //    throws, so NOTIFY_PROVIDER=msg91 plus an auth key (now set for login
   //    SMS) would have silently killed every push. A failure here is logged
   //    and the push still goes out.
+  //
+  //    Recipients: the rider's number for every type except the admin alert,
+  //    which goes to each configured admin number instead. Each send is
+  //    caught on its own, so one bad admin number does not stop the others.
+  const recipients = tpl.audience === 'admins'
+    ? env.msg91.adminAlertPhones
+    : (rec.to ? [rec.to] : []);
+
+  if (rec.params?.smsError) {
+    // Not sendable as built (missing driver, over-long value, ...). The
+    // provider will refuse it too; this line says WHY.
+    console.error(`[notification] ${type} ${rec.bookingNumber}: SMS not sent — ${rec.params.smsError}`);
+  } else if (rec.params?.smsCompacted) {
+    console.warn(
+      `[notification] ${type} ${rec.bookingNumber}: shorter wording used for ` +
+        `${rec.params.smsCompacted.join(', ')} to stay within ${env.msg91.smsVarMax} chars`,
+    );
+  }
+
   let sendResult = null;
-  if (rec.to) {
-    try {
-      const provider = notifyProvider.getProvider();
-      sendResult = await provider.send({
-        to: rec.to,
-        channel: rec.channel,
-        template: rec.template,
-        params: rec.params,
-      });
-    } catch (err) {
-      console.error(`[notification] ${rec.channel} failed for ${type} ${bookingId}: ${err.message}`);
+  let sendCount = 0;
+  if (recipients.length) {
+    const provider = notifyProvider.getProvider();
+    for (const recipient of recipients) {
+      try {
+        sendResult = await provider.send({
+          to: recipient,
+          channel: rec.channel,
+          template: rec.template,
+          params: rec.params,
+        });
+        if (sendResult?.status === 'SENT') sendCount += 1;
+      } catch (err) {
+        console.error(`[notification] ${rec.channel} failed for ${type} ${bookingId}: ${err.message}`);
+      }
     }
+  } else if (tpl.audience === 'admins') {
+    console.warn(`[notification] ${type} ${rec.bookingNumber}: MSG91_ADMIN_ALERT_PHONES is empty — admin SMS skipped`);
   } else {
     console.warn(`[notification] ${type} ${rec.bookingNumber}: no phone on the booking — ${rec.channel} skipped`);
   }
@@ -660,8 +793,9 @@ async function handle(job) {
   console.log(
     `[notification] ${type} ${rec.bookingNumber} -> ` +
       (sendResult
-        ? `${rec.channel} ${sendResult.status}${sendResult.messageId ? ` (${sendResult.messageId})` : ''} | `
-        : rec.to ? `${rec.channel} FAILED | ` : '') +
+        ? `${rec.channel} ${sendResult.status}${sendResult.messageId ? ` (${sendResult.messageId})` : ''}` +
+          (recipients.length > 1 ? ` [${sendCount}/${recipients.length} recipients]` : '') + ' | '
+        : recipients.length ? `${rec.channel} FAILED | ` : '') +
       (pushResult ? `push ${JSON.stringify(pushResult)}` : 'no push for this type') +
       (emailResult
         ? ` | email ${emailResult.skipped ? emailResult.reason : emailResult.failed ? 'FAILED' : 'sent'}`
@@ -669,7 +803,7 @@ async function handle(job) {
   );
 
   return {
-    sent: !!rec.to,
+    sent: sendCount > 0,
     pushed: !!(rec.customerId && pushTpl),
     emailed: !!(emailResult && !emailResult.skipped && !emailResult.failed),
     bookingNumber: rec.bookingNumber,

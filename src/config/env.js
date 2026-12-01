@@ -20,6 +20,15 @@ function required(key, { min } = {}) {
   return value;
 }
 
+/**
+ * An MSG91 template's variable names from a comma-separated env var, or
+ * var1..varN — what MSG91 generates when a DLT template is imported.
+ */
+function varNames(key, count) {
+  const fromEnv = (process.env[key] || '').split(',').map((s) => s.trim()).filter(Boolean);
+  return fromEnv.length ? fromEnv : Array.from({ length: count }, (_, i) => `var${i + 1}`);
+}
+
 const env = {
   nodeEnv: process.env.NODE_ENV || 'development',
   isProd: process.env.NODE_ENV === 'production',
@@ -438,6 +447,41 @@ const env = {
      */
     smsVarMax: Number(process.env.MSG91_SMS_VAR_MAX || 60),
     bookingVars: (process.env.MSG91_BOOKING_VARS || 'var1,var2,var3,var4,var5,var6')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+    /*
+     * THE FOUR NOTIFICATION TEMPLATES ADDED AFTER booking_confirmed.
+     *
+     * Same shape as MSG91_BOOKING_TEMPLATE_ID: MSG91's template id (from
+     * MSG91 -> SMS -> Templates, already linked to the approved DLT template),
+     * sent through the same flow API by sms.service.sendTemplate. An empty id
+     * turns that one SMS off and nothing else — the notify provider logs the
+     * message instead of sending it, exactly as it did before these existed.
+     *
+     *   ABHI_CABS_BOOKING_CANCELLATION_CONFIRMATION  MSG91_CANCELLATION_TEMPLATE_ID
+     *   ABHI_CABS_NEW_BOOKING_ALERT_ADMIN            MSG91_ADMIN_NEW_BOOKING_TEMPLATE_ID
+     *   ABHI_CABS_BOOKING_UPDATE_NOTIFICATION        MSG91_BOOKING_UPDATE_TEMPLATE_ID
+     *   ABHI_CABS_DRIVER_CONFIRMED                   MSG91_DRIVER_CONFIRMED_TEMPLATE_ID
+     *
+     * The *_VARS lists are the template's variable NAMES in the order the
+     * approved text reads them (MSG91 substitutes by name — see bookingVars).
+     */
+    cancellationTemplateId: process.env.MSG91_CANCELLATION_TEMPLATE_ID || '',
+    adminNewBookingTemplateId: process.env.MSG91_ADMIN_NEW_BOOKING_TEMPLATE_ID || '',
+    bookingUpdateTemplateId: process.env.MSG91_BOOKING_UPDATE_TEMPLATE_ID || '',
+    driverConfirmedTemplateId: process.env.MSG91_DRIVER_CONFIRMED_TEMPLATE_ID || '',
+    cancellationVars: varNames('MSG91_CANCELLATION_VARS', 3),
+    adminNewBookingVars: varNames('MSG91_ADMIN_NEW_BOOKING_VARS', 4),
+    bookingUpdateVars: varNames('MSG91_BOOKING_UPDATE_VARS', 3),
+    driverConfirmedVars: varNames('MSG91_DRIVER_CONFIRMED_VARS', 4),
+    /*
+     * Who receives ABHI_CABS_NEW_BOOKING_ALERT_ADMIN. Comma-separated 10-digit
+     * mobiles. There was no admin mobile setting anywhere in the backend
+     * before this template, so this is new. Empty = the alert is not sent
+     * (logged), and nothing else changes.
+     */
+    adminAlertPhones: (process.env.MSG91_ADMIN_ALERT_PHONES || '')
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean),

@@ -43,6 +43,10 @@ const mock = {
  */
 const SMS_KIND = {
   booking_confirmed: 'BOOKING_CONFIRMED',
+  booking_cancelled: 'BOOKING_CANCELLED',   // ABHI_CABS_BOOKING_CANCELLATION_CONFIRMATION
+  admin_new_booking: 'ADMIN_NEW_BOOKING',   // ABHI_CABS_NEW_BOOKING_ALERT_ADMIN
+  booking_updated: 'BOOKING_UPDATED',       // ABHI_CABS_BOOKING_UPDATE_NOTIFICATION
+  driver_assigned: 'DRIVER_CONFIRMED',      // ABHI_CABS_DRIVER_CONFIRMED
 };
 
 const msg91 = {
