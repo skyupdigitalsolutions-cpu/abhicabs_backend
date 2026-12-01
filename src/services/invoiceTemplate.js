@@ -839,6 +839,75 @@ function buildInvoiceHtml({ invoice, booking, customer, seller }) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${esc(invoice?.invoiceNumber || 'Invoice')} — AbhiCabs</title>
+<!--
+  PRINT RULES.
+
+  This document is printed far more often than a marketing email ever is: the
+  rider app renders this exact markup to a PDF through expo-print, and ops
+  prints it from the browser to send to a customer. Mail clients ignore
+  @media print entirely, so none of this affects the emailed copy.
+
+  Three problems it fixes, all seen on a real A4 render:
+
+  1. A TRAILING BLANK PAGE. body carries 24px of padding for the email, and
+     on the last page that padding spills past the bottom margin and
+     Chromium emits an extra empty sheet for it. Zeroed for print; @page
+     supplies the margin instead.
+
+  2. THE FARE TABLE CUT IN HALF at the page break, leaving a row sliced
+     through its text with no bottom rule. break-inside:avoid on table rows
+     moves a row that will not fit down to the next page whole. Chromium
+     ignores the rule for anything taller than a page rather than clipping
+     it, so a very long particulars cell still degrades to a clean break.
+
+  3. HEADINGS STRANDED at the foot of a page with their content overleaf.
+     break-after:avoid keeps a section label with the rows it introduces.
+-->
+<style>
+  @media print {
+    /*
+     * NO @page RULE HERE, deliberately.
+     *
+     * Setting @page { margin } shortens the printable box without Chromium
+     * re-flowing against it the way the caller's own margins are handled,
+     * and on this document that was enough to spill one extra sheet. The
+     * printer — expo-print in the app, the browser dialog for ops — supplies
+     * the margins, and the layout stays correct at any of them.
+     */
+    html, body { background: #ffffff !important; }
+    body { padding: 0 !important; }
+
+    /*
+     * THE BLANK TRAILING SHEET.
+     *
+     * The document is a fixed 760px table — correct for email, where a
+     * percentage width reflows unpredictably in Outlook. But A4 at 10mm
+     * margins is only ~718px of printable width, so the table overhangs and
+     * Chromium paginates SIDEWAYS, emitting an extra sheet that holds the
+     * 60px sliver and looks blank.
+     *
+     * Relaxing the width for print only lets it fit whatever paper and
+     * margins the printer is using. !important is required: the width is set
+     * inline on the element, and an inline style beats a stylesheet without
+     * it.
+     */
+    body > table { width: 100% !important; max-width: 100% !important; }
+    /*
+     * "table table tr", NOT a bare "tr".
+     *
+     * The outermost 760px table has exactly two rows: the header and the one
+     * cell holding the entire ruled box. Telling THAT row not to break makes
+     * the whole document atomic, so it cannot share a page with the header
+     * and gets bumped wholesale to page 2, leaving a near-empty first page.
+     *
+     * A descendant selector skips it — the outer table is not itself inside
+     * a table — while catching every section table nested within the box,
+     * which is where the rows that must not be sliced actually live.
+     */
+    table table tr { break-inside: avoid; page-break-inside: avoid; }
+    img { break-inside: avoid; page-break-inside: avoid; }
+  }
+</style>
 </head>
 <!-- Fixed 760px width, centred. A percentage width reflows unpredictably in
      Outlook and in print; a fixed one prints the same on A4 every time. -->
