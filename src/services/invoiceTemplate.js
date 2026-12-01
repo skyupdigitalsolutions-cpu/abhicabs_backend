@@ -892,6 +892,35 @@ function buildInvoiceHtml({ invoice, booking, customer, seller }) {
      * it.
      */
     body > table { width: 100% !important; max-width: 100% !important; }
+
+    /*
+     * THE BOX BORDER AT A PAGE BREAK.
+     *
+     * The whole document sits in ONE bordered <td>. Chromium does not repeat
+     * a border on the fragments of an element it splits across pages, so the
+     * box ran off the bottom of page 1 with no closing rule and resumed on
+     * page 2 with no opening one. There is no property that fixes that —
+     * box-decoration-break does not apply to a block fragmented by paged
+     * media here.
+     *
+     * So for print the border moves OFF the box and ONTO each section table
+     * inside it. Every section becomes its own closed rectangle, stacked
+     * edge to edge, which looks identical to the single box on screen but
+     * closes correctly wherever the break lands.
+     *
+     * Each section's own border-top is zeroed because the section above now
+     * supplies that line as its border-bottom — leaving both would double
+     * every separator. Row rules INSIDE a section (the Total line in the
+     * fare table) sit on their own cells and are untouched.
+     */
+    td.abx-box { border: 0 !important; }
+    td.abx-box > table {
+      border-left: 1px solid ${LINE} !important;
+      border-right: 1px solid ${LINE} !important;
+      border-top: 0 !important;
+      border-bottom: 1px solid ${LINE} !important;
+    }
+    td.abx-box > table:first-of-type { border-top: 1px solid ${LINE} !important; }
     /*
      * "table table tr", NOT a bare "tr".
      *
@@ -923,7 +952,7 @@ function buildInvoiceHtml({ invoice, booking, customer, seller }) {
 
   <!-- Everything below sits inside one ruled box -->
   <tr>
-    <td style="border:1px solid ${LINE};">
+    <td class="abx-box" style="border:1px solid ${LINE};">
 
       <!-- Banner -->
       <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
