@@ -759,35 +759,32 @@ function buildInvoiceHtml({ invoice, booking, customer, seller }) {
    * this row to know whether to expect anything at all.
    */
   /*
-   * PAYMENT MODE — the booking's own `payment_mode` column.
+   * PAYMENT MODE — the INSTRUMENT. UPI, Card, Net banking, Wallet or Cash.
    *
-   * Distinct from Payment Type below, and the two are easy to confuse, so:
+   * Taken from the captured payment's own `method`, which the gateway tells
+   * us, and only then from the booking's `payment_method` column. NOT from
+   * `payment_mode` (ZERO / PARTIAL / FULL): that column says how much was due
+   * when, not how it was tendered, and a customer reading "Payment Mode:
+   * PARTIAL" learns nothing about their own money.
    *
-   *   Payment Mode  how the booking was SOLD. Chosen at checkout, fixed for
-   *                 the life of the booking, and the thing that decides what
-   *                 the gateway is allowed to charge and when.
-   *   Payment Type  what actually HAPPENED. Moves as money lands.
-   *
-   * A booking sold as FULL that the rider never paid shows "Full payment at
-   * booking" against "Online (payment pending)" — which is exactly the pair
-   * ops needs to see to know something went wrong, and the reason printing
-   * only one of them would hide it.
+   * A booking with nothing captured yet has no instrument to report. The
+   * honest answers are "Cash" when it was sold to be collected after the ride
+   * and "Online (not yet paid)" otherwise — never a guess at which app the
+   * rider will eventually reach for.
    */
-  const PAYMENT_MODE_LABEL = {
-    ZERO: 'Pay after the ride',
-    PARTIAL: 'Advance at booking, balance after the ride',
-    FULL: 'Full payment at booking',
-  };
-  const paymentModeLine = booking?.paymentMode
-    ? PAYMENT_MODE_LABEL[booking.paymentMode] || String(booking.paymentMode)
-    : null;
+  const paymentModeLine =
+    settlement.method ||
+    (booking?.paymentMode === 'ZERO' ? 'Cash' : 'Online (not yet paid)');
 
   const paymentTypeLine = settlement.settled
     ? `Prepaid — Rs ${money(settlement.paid)} paid in advance`
     : settlement.paid > 0.009
       ? `Rs ${money(settlement.paid)} paid in advance`
       : booking?.paymentMode === 'ZERO'
-        ? 'Cash'
+        // Not "Cash" — that is the instrument, and it is on the Payment Mode
+        // row directly above. This row answers the other question: nothing
+        // has been taken yet and the driver collects at the end.
+        ? 'Pay after the ride'
         : 'Online (payment pending)';
 
   const description = [
@@ -1132,11 +1129,7 @@ function buildInvoiceText({ invoice, booking }) {
         : []),
     `Km Limit     ${kmLimitLine(booking || {}) || '—'}`,
     '',
-    `Payment Mode ${
-      { ZERO: 'Pay after the ride', PARTIAL: 'Advance at booking, balance after the ride', FULL: 'Full payment at booking' }[
-        booking?.paymentMode
-      ] || booking?.paymentMode || '—'
-    }`,
+    `Payment Mode ${pay.method || (booking?.paymentMode === 'ZERO' ? 'Cash' : 'Online (not yet paid)')}`,
     '',
     `Final Amount Rs. ${total}`,
     `Amount Paid  Rs. ${money(paid)}`,
