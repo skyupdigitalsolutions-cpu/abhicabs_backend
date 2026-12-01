@@ -97,6 +97,19 @@ router.get(
   invoiceCtrl.myInvoiceHtml
 );
 
+/**
+ * The booking confirmation as HTML, also for the app to print.
+ *
+ * Unlike /invoice/html this works from the moment the booking exists — an
+ * invoice is only written when the trip completes, and a rider needs something
+ * to show a hotel or a travel desk well before then.
+ */
+router.get(
+  '/:id/confirmation/html',
+  validate({ params: ls.idParamSchema }),
+  invoiceCtrl.myConfirmationHtml
+);
+
 /* ---------------- cancellation ---------------- */
 
 /**

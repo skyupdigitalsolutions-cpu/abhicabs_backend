@@ -9,7 +9,7 @@
  * instead of failing to boot.
  *
  * Contract:
- *   send({ to, subject, text, html }) -> { messageId, channel }
+ *   send({ to, subject, text, html, bcc }) -> { messageId, channel }
  *
  * ---------------------------------------------------------------------------
  * WHY THERE ARE TWO REAL PROVIDERS
@@ -39,9 +39,10 @@ const env = require('../../config/env');
 const consoleProvider = {
   name: 'console',
   configured: false,
-  async send({ to, subject, text }) {
+  async send({ to, subject, text, bcc }) {
     const messageId = `mail_console_${Math.random().toString(36).slice(2, 11)}`;
-    console.log(`[mail:console] -> ${to} | ${subject}\n${text}\n(${messageId})`);
+    const copies = bcc && bcc.length ? ` | bcc ${bcc.join(', ')}` : '';
+    console.log(`[mail:console] -> ${to}${copies} | ${subject}\n${text}\n(${messageId})`);
     return { messageId, channel: 'console' };
   },
   async verify() {
@@ -80,13 +81,16 @@ function buildSmtp() {
   return {
     name: 'smtp',
     configured: true,
-    async send({ to, subject, text, html }) {
+    async send({ to, subject, text, html, bcc }) {
       const info = await transporter.sendMail({
         from: env.mail.from,
         to,
         subject,
         text,
         html,
+        // Omitted entirely when empty. An empty bcc is not the same as no bcc
+        // to every provider, and the difference surfaces as a rejected send.
+        ...(bcc && bcc.length ? { bcc } : {}),
         ...(env.mail.replyTo ? { replyTo: env.mail.replyTo } : {}),
       });
       return { messageId: info.messageId, channel: 'email' };
@@ -122,7 +126,7 @@ function buildBrevo() {
   return {
     name: 'brevo',
     configured: true,
-    async send({ to, subject, text, html }) {
+    async send({ to, subject, text, html, bcc }) {
       // Node 20 ships global fetch, so there is nothing extra to install. The
       // abort timer mirrors the SMTP timeouts — a stalled mail API must not
       // hold an OTP request open.
@@ -140,6 +144,7 @@ function buildBrevo() {
           body: JSON.stringify({
             sender,
             to: [{ email: to }],
+            ...(bcc && bcc.length ? { bcc: bcc.map((email) => ({ email })) } : {}),
             subject,
             textContent: text,
             ...(html ? { htmlContent: html } : {}),

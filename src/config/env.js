@@ -318,6 +318,19 @@ const env = {
    */
   company: {
     phone: process.env.COMPANY_PHONE || '',
+    /** Second support line. Printed beside the first in the mail header. */
+    phoneAlt: process.env.COMPANY_PHONE_ALT || '',
+    /**
+     * Shown in the header of the confirmation and the receipt, so a rider has
+     * the address and the site in the first inch of the document rather than
+     * buried in the terms at the bottom.
+     *
+     * The email falls back to MAIL_REPLY_TO: a support address a customer is
+     * told to write to must be one that actually receives replies, and that is
+     * already the definition of reply-to.
+     */
+    website: process.env.COMPANY_WEBSITE || '',
+    supportEmail: process.env.COMPANY_SUPPORT_EMAIL || process.env.MAIL_REPLY_TO || '',
   },
 
   mail: {
@@ -381,6 +394,22 @@ const env = {
     // credential shown on the neighbouring tab — that one drives the blocked
     // smtp-relay.brevo.com path.
     brevoApiKey: process.env.BREVO_API_KEY || '',
+
+    /**
+     * Who gets a blind copy of every booking confirmation and receipt.
+     *
+     * BCC, not TO: the customer's copy must not expose internal addresses, and
+     * a rider hitting Reply-All should not land in the ops inbox. Comma or
+     * semicolon separated, whitespace tolerated, so a value pasted out of a
+     * spreadsheet works.
+     *
+     * Empty turns the feature off entirely — no header is added at all, which
+     * matters because some providers reject an empty bcc array.
+     */
+    adminRecipients: String(process.env.ADMIN_EMAILS || '')
+      .split(/[,;]/)
+      .map((a) => a.trim())
+      .filter((a) => a.includes('@')),
   },
 
   /* ---------------- MSG91 SMS ---------------- */

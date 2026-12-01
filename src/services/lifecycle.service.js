@@ -850,7 +850,9 @@ async function completeTrip(bookingId, actor, meta, { finalFare = null, odometer
           gstin: inv.sellerGstin ?? gstConfig?.gstin ?? null,
           legalName: inv.sellerLegalName ?? gstConfig?.legalName ?? null,
           phone: env.company?.phone || null,
-          supportEmail: env.mail?.replyTo || 'support@abhicabs.in',
+          phoneAlt: env.company?.phoneAlt || null,
+          supportEmail: env.company?.supportEmail || env.mail?.replyTo || 'support@abhicabs.in',
+          website: env.company?.website || null,
         },
       });
     } catch (err) {

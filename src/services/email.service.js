@@ -377,6 +377,24 @@ async function sendPasswordResetEmail({ to, name, resetUrl, ttlSeconds }) {
  * Never throws. A mail provider being down must not fail a notification job,
  * which would have BullMQ retry a push the rider already received.
  */
+/**
+ * Who gets a blind copy of a customer-facing document.
+ *
+ * BCC rather than a second send: one call, one message id, and the admin copy
+ * cannot be delivered while the rider's fails (or the reverse), which is
+ * exactly the inconsistency that makes a billing dispute unresolvable.
+ *
+ * The recipient is filtered OUT of their own copy list. Ops addresses turn up
+ * as booking contacts during testing, and a message BCC'd to its own To lands
+ * twice in that mailbox and reads as a duplicate-send bug.
+ */
+function adminCopies(to) {
+  const list = env.mail?.adminRecipients || [];
+  if (!list.length) return [];
+  const recipient = String(to || '').trim().toLowerCase();
+  return list.filter((a) => a.toLowerCase() !== recipient);
+}
+
 async function sendBookingConfirmedEmail({ to, name, booking = {}, seller }) {
   if (!isDeliverableEmail(to)) {
     // Phone-first account with a placeholder address. Normal, not an error.
@@ -417,9 +435,13 @@ async function sendBookingConfirmedEmail({ to, name, booking = {}, seller }) {
       subject = `Booking ${bookingNumber} confirmed — ${total}`;
     }
 
-    const result = await getProvider().send({ to, subject, text, html });
+    const bcc = adminCopies(to);
+    const result = await getProvider().send({ to, subject, text, html, bcc });
 
-    console.log(`[mail] booking ${bookingNumber} confirmation sent to ${maskEmail(to)} (${result.messageId})`);
+    console.log(
+      `[mail] booking ${bookingNumber} confirmation sent to ${maskEmail(to)}` +
+        `${bcc.length ? ` (+${bcc.length} admin copy${bcc.length === 1 ? '' : 'ies'})` : ''} (${result.messageId})`,
+    );
     return { ...result, to: maskEmail(to) };
   } catch (err) {
     console.error('[mail] booking confirmation send failed:', err.message);
@@ -465,9 +487,13 @@ async function sendInvoiceEmail({ to, name, invoice, booking, customer, seller }
     const isTax = invoice?.type === 'TAX';
     const subject = `${isTax ? 'Tax invoice' : 'Invoice'} ${invoice?.invoiceNumber ?? ''} — ${BRAND}`.trim();
 
-    const result = await getProvider().send({ to, subject, text, html });
+    const bcc = adminCopies(to);
+    const result = await getProvider().send({ to, subject, text, html, bcc });
 
-    console.log(`[mail] invoice ${invoice?.invoiceNumber} sent to ${maskEmail(to)} (${result.messageId})`);
+    console.log(
+      `[mail] invoice ${invoice?.invoiceNumber} sent to ${maskEmail(to)}` +
+        `${bcc.length ? ` (+${bcc.length} admin copy${bcc.length === 1 ? '' : 'ies'})` : ''} (${result.messageId})`,
+    );
     return { ...result, to: maskEmail(to) };
   } catch (err) {
     console.error('[mail] invoice send failed:', err.message);

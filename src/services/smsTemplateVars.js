@@ -80,11 +80,18 @@ function uniq(list) {
   return out;
 }
 
-/** "Ravi Kumar Shetty" -> ["Ravi Kumar Shetty", "Ravi"]. */
+/**
+ * "Ravi Kumar Shetty" -> ["Ravi Kumar Shetty", "Ravi S", "Ravi"].
+ * First name plus last initial before first name alone: still tells two
+ * Ravis apart.
+ */
 function nameCandidates(name) {
   const full = ascii(name);
   if (!full) return [];
-  return uniq([full, full.split(' ')[0]]);
+  const words = full.split(' ');
+  const first = words[0];
+  const lastInitial = words.length > 1 ? words[words.length - 1][0] : null;
+  return uniq([full, lastInitial ? `${first} ${lastInitial}` : null, first].filter(Boolean));
 }
 
 /** Any Indian mobile -> its 10 digits, or null. Same rule as sms.service. */
@@ -99,6 +106,12 @@ function amount(value) {
   const n = Number(value);
   if (value == null || value === '' || !Number.isFinite(n)) return null;
   return n.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+/** 3560 -> "3,560"; 3999.5 -> "3,999.50". Paise only when there are any. */
+function amountShort(value) {
+  const full = amount(value);
+  return full ? full.replace(/\.00$/, '') : null;
 }
 
 /* ------------------------------------------------------------------ *
@@ -138,6 +151,19 @@ function whenShort(date) {
   if (!p) return null;
   const time = p.minute === '00' ? `${p.hour} ${p.period}` : `${p.hour}:${p.minute} ${p.period}`;
   return `${p.day} ${p.month} ${time}`;
+}
+
+/**
+ * The same moment, shorter each time — for the 30-character DLT limit:
+ *   "22 Nov 7 PM" -> "22 Nov 7PM" -> "22/11 7PM"
+ * Never loses the day, the month or the time.
+ */
+function whenVariants(date) {
+  const p = istParts(date);
+  if (!p) return [];
+  const time = p.minute === '00' ? `${p.hour}` : `${p.hour}:${p.minute}`;
+  const month = String(new Date(date).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', month: 'numeric' }));
+  return uniq([`${p.day} ${p.month} ${time} ${p.period}`, `${p.day} ${p.month} ${time}${p.period}`, `${p.day}/${month} ${time}${p.period}`]);
 }
 
 /** "27 Nov 2026, 7:00 PM" — template 2 example. */
@@ -213,11 +239,35 @@ function routeCandidates(b) {
   return uniq(pairs.sort((a, c) => a.rank - c.rank).map((p) => p.text));
 }
 
-/** "Bengaluru to Mysuru, 22 Nov 9 AM" candidates (templates 1 and 3). */
+/**
+ * Destination alone — "To Kalaburagi". The rider knows where they are being
+ * picked up; where they are going is the part that identifies the trip.
+ */
+function destinationCandidates(b) {
+  if (b.tripType === 'HOURLY') return ['Local rental'];
+  return placeCandidates(b.dropAddress).map((t) => `To ${t}`);
+}
+
+/**
+ * "Bengaluru to Mysuru, 22 Nov 9 AM" and every shorter wording, most
+ * detailed first (templates 1 and 3).
+ *
+ * DLT allows 30 characters per variable, and a route plus a date and time
+ * rarely fits in 30 — the approved example "Bengaluru to Kalaburagi, 22 Nov
+ * 7 PM" is itself 36. So the date and time are NEVER dropped, and the route
+ * gives way first: full route -> shorter route -> destination only
+ * ("To Kalaburagi, 22 Nov 7 PM") -> the date and time alone. Whichever is
+ * used, the job logs that shorter wording was needed.
+ */
 function routeAndWhenCandidates(b) {
-  const when = whenShort(b.pickupAt);
-  if (!when) return [];
-  return routeCandidates(b).map((r) => `${r}, ${when}`);
+  const whens = whenVariants(b.pickupAt);
+  if (!whens.length) return [];
+  const out = [];
+  const join = (r) => whens.forEach((w) => out.push(`${r}, ${w}`, `${r} ${w}`));
+  routeCandidates(b).forEach(join);
+  destinationCandidates(b).forEach(join);
+  out.push(...whens);
+  return uniq(out);
 }
 
 /* ------------------------------------------------------------------ *
@@ -269,12 +319,31 @@ function bookingAndName(b) {
   const number = ascii(b.bookingNumber);
   if (!number) return [];
   const name = b.guestName || b.customer?.user?.name;
-  return nameCandidates(name).map((n) => `${number} ${n}`);
+  return withNumber(number, nameCandidates(name));
+}
+
+/**
+ * "ABH-2026-001245 Rahul" candidates. The booking number (16 characters with
+ * its space) is never shortened; on the 30-character limit that leaves 14 for
+ * the name, so a first name longer than that is shortened as the very last
+ * option — the booking number is what identifies the booking.
+ */
+function withNumber(number, names) {
+  if (!number || !names.length) return [];
+  const out = names.map((n) => `${number} ${n}`);
+  const room = maxLen() - number.length - 1;
+  const shortest = names[names.length - 1];
+  if (room >= 3 && shortest.length > room) out.push(`${number} ${shortest.slice(0, room)}`);
+  return out;
 }
 
 /** Display name of the booked class, e.g. "Swift Dzire CNG". */
 function vehicleName(b) {
-  return uniq([b.vehicleName, titleCase(b.vehicleClass)]);
+  const full = uniq([b.vehicleName, titleCase(b.vehicleClass)]);
+  // "Toyota Innova Crysta 7+1 Captain Seats" -> "Toyota Innova" as a last
+  // resort for the 30-character limit.
+  const short = full.map((n) => n.split(' ').slice(0, 2).join(' '));
+  return uniq([...full, ...short]);
 }
 
 /* ------------------------------------------------------------------ *
@@ -306,10 +375,13 @@ function adminNewBooking(b) {
   return assemble('NEW_BOOKING_ALERT_ADMIN', env.msg91.adminNewBookingVars, [
     {
       label: 'booking id + customer name',
-      candidates: number ? nameCandidates(name).map((n) => `${number} ${n}`) : [],
+      candidates: withNumber(number, nameCandidates(name)),
     },
     { label: 'customer mobile', candidates: customerMobile ? [customerMobile] : [] },
-    { label: 'pickup + destination', candidates: routeCandidates(b) },
+    {
+      label: 'pickup + destination',
+      candidates: [...routeCandidates(b), ...destinationCandidates(b)],
+    },
     { label: 'travel date + time', candidates: [whenLong(b.pickupAt)].filter(Boolean) },
   ]);
 }
@@ -325,14 +397,23 @@ function adminNewBooking(b) {
 function updateCandidates(b) {
   const u = b.update || {};
   const fare = amount(u.total);
+  const fareS = amountShort(u.total);
   const fareOnly = u.from && u.to && String(u.from) === String(u.to);
-  if (fareOnly) return fare ? [`Fare revised to Rs ${fare}`] : [];
-  const to = vehicleName(b)[0] || titleCase(u.to);
-  if (!to) return [];
-  return uniq([
-    fare ? `Vehicle changed to ${to}, fare now Rs ${fare}` : null,
-    `Vehicle changed to ${to}`,
-  ].filter(Boolean));
+  if (fareOnly) {
+    return fare ? uniq([`Fare revised to Rs ${fare}`, `Fare revised to Rs ${fareS}`, `New fare Rs ${fareS}`]) : [];
+  }
+  const names = uniq([vehicleName(b)[0], titleCase(u.to)]);
+  if (!names.length) return [];
+  const out = [];
+  names.forEach((to) => {
+    if (fare) out.push(`Vehicle changed to ${to}, fare now Rs ${fare}`, `Vehicle changed to ${to}, Rs ${fareS}`, `Vehicle now ${to}, Rs ${fareS}`, `Now ${to}, fare Rs ${fareS}`, `Now ${to}, Rs ${fareS}`);
+  });
+  names.forEach((to) => out.push(`Vehicle changed to ${to}`, `Vehicle now ${to}`, `Now ${to}`));
+  // A class name too long for 30 characters: still say what happened and
+  // what it costs now — the new class is on the trip screen in the app.
+  if (fare) out.push(`Vehicle changed, fare Rs ${fareS}`, `Vehicle changed, Rs ${fareS}`);
+  out.push('Your vehicle was changed');
+  return uniq(out);
 }
 
 function bookingUpdate(b) {
@@ -360,7 +441,7 @@ function driverConfirmed(b) {
     { label: 'driver contact number', candidates: driverMobile ? [driverMobile] : [] },
     {
       label: 'vehicle model + registration',
-      candidates: reg ? models.map((m) => `${m} ${reg}`) : [],
+      candidates: reg ? [...models.map((m) => `${m} ${reg}`), reg] : [],
     },
   ]);
 }

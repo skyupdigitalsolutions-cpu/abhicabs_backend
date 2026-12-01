@@ -94,7 +94,9 @@ exports.myInvoiceHtml = asyncHandler(async (req, res) => {
       // should call anyway.
       legalName: invoice.sellerLegalName || gstConfig?.legalName || null,
       phone: env.company?.phone || null,
-      supportEmail: env.mail?.replyTo || 'support@abhicabs.in',
+      phoneAlt: env.company?.phoneAlt || null,
+      supportEmail: env.company?.supportEmail || env.mail?.replyTo || 'support@abhicabs.in',
+      website: env.company?.website || null,
     },
   });
 
@@ -105,6 +107,60 @@ exports.myInvoiceHtml = asyncHandler(async (req, res) => {
       // So the app can name the file without parsing the markup.
       fileName: `AbhiCabs-${String(invoice.invoiceNumber).replace(/\//g, '-')}.pdf`,
       invoiceNumber: invoice.invoiceNumber,
+    },
+  });
+});
+/**
+ * GET /bookings/:id/confirmation/html
+ *
+ * The BOOKING CONFIRMATION as HTML, for the app to render to a PDF — the
+ * sibling of myInvoiceHtml above.
+ *
+ * ---------------------------------------------------------------------------
+ * WHY A SECOND DOCUMENT
+ * ---------------------------------------------------------------------------
+ * An invoice only exists once the trip COMPLETES (lifecycle.completeTrip ->
+ * billing.finaliseBooking). Between booking and drop-off there is nothing for
+ * a rider to download, which is precisely the window in which they need
+ * something to show: a hotel, an employer's travel desk, a security gate at
+ * the pickup. The confirmation covers it.
+ *
+ * Available from the moment the booking exists and for the whole life of it,
+ * including after completion — a rider who wants the originally quoted fare
+ * after an invoice has superseded it should still be able to get it.
+ *
+ * Same template as the emailed confirmation, for the same reason the invoice
+ * route shares its own: one renderer, so the copy in the inbox and the copy on
+ * the phone cannot drift.
+ */
+exports.myConfirmationHtml = asyncHandler(async (req, res) => {
+  // Ownership gate. findById throws for a booking the caller does not own.
+  const booking = await bookingService.findById(req.params.id, req.user);
+
+  const { buildBookingConfirmationHtml } = require('../services/bookingConfirmationTemplate');
+
+  const html = buildBookingConfirmationHtml({
+    booking,
+    name: booking.customer?.user?.name || booking.guestName || null,
+    /*
+     * Only the fields that differ from the template's own defaults are passed.
+     * `seller` is merged OVER them, so a null here would blank out a perfectly
+     * good built-in — hence the || null on each, never an empty string.
+     */
+    seller: {
+      phone: env.company?.phone || null,
+      phoneAlt: env.company?.phoneAlt || null,
+      email: env.company?.supportEmail || env.mail?.replyTo || null,
+      website: env.company?.website || null,
+    },
+  });
+
+  res.json({
+    success: true,
+    data: {
+      html,
+      fileName: `AbhiCabs-Booking-${booking.bookingNumber}.pdf`,
+      bookingNumber: booking.bookingNumber,
     },
   });
 });

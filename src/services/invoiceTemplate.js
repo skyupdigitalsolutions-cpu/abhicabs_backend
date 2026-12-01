@@ -603,7 +603,21 @@ const TERMS = [
 function brandMark(support = {}) {
   const url = env.billing?.logoUrl;
   const phone = support.phone || env.company?.phone || null;
-  const phoneAlt = support.phoneAlt || null;
+  const phoneAlt = support.phoneAlt || env.company?.phoneAlt || null;
+  const email = support.email || support.supportEmail || env.company?.supportEmail || null;
+  const website = support.website || env.company?.website || null;
+
+  /*
+   * A site shown as "abhicabs24x7.com" still has to LINK somewhere. Mail
+   * clients turn a bare domain into a link on their own and get the scheme
+   * wrong often enough that it is worth being explicit, so the visible text
+   * stays clean and the href is spelled out.
+   */
+  const websiteHref = website
+    ? /^https?:\/\//i.test(website)
+      ? website
+      : `https://${website}`
+    : null;
 
   const logo = url
     ? `<img src="${esc(url)}" alt="ABHICABS" width="210"
@@ -617,7 +631,7 @@ function brandMark(support = {}) {
    * No number configured — the header falls back to the old centred mark
    * rather than rendering a lopsided row with an empty right-hand cell.
    */
-  if (!phone) {
+  if (!phone && !email && !website) {
     return `
   <tr>
     <td align="center" style="padding:0 0 14px;">${logo}</td>
@@ -632,10 +646,20 @@ function brandMark(support = {}) {
           <td align="left" valign="middle" style="text-align:left;">${logo}</td>
           <td align="right" valign="middle" style="text-align:right;">
             <div style="font:400 10px/1.5 Arial,Helvetica,sans-serif;color:#8a8a8a;letter-spacing:.12em;text-transform:uppercase;">Need help?</div>
-            <div style="font:700 15px/1.5 Arial,Helvetica,sans-serif;color:${INK};white-space:nowrap;">${esc(phone)}</div>
+            <div style="font:700 14px/1.5 Arial,Helvetica,sans-serif;color:${INK};white-space:nowrap;">${esc(phone)}</div>
             ${
               phoneAlt
-                ? `<div style="font:700 15px/1.5 Arial,Helvetica,sans-serif;color:${INK};white-space:nowrap;">${esc(phoneAlt)}</div>`
+                ? `<div style="font:700 14px/1.5 Arial,Helvetica,sans-serif;color:${INK};white-space:nowrap;">${esc(phoneAlt)}</div>`
+                : ''
+            }
+            ${
+              email
+                ? `<div style="font:400 11px/1.6 Arial,Helvetica,sans-serif;white-space:nowrap;"><a href="mailto:${esc(email)}" style="color:${INK};text-decoration:none;">${esc(email)}</a></div>`
+                : ''
+            }
+            ${
+              website
+                ? `<div style="font:400 11px/1.6 Arial,Helvetica,sans-serif;white-space:nowrap;"><a href="${esc(websiteHref)}" style="color:${INK};text-decoration:none;">${esc(website)}</a></div>`
                 : ''
             }
           </td>
@@ -774,7 +798,19 @@ function buildInvoiceHtml({ invoice, booking, customer, seller }) {
    */
   const paymentModeLine =
     settlement.method ||
-    (booking?.paymentMode === 'ZERO' ? 'Cash' : 'Online (not yet paid)');
+    /*
+     * Money HAS arrived but the instrument was never recorded — an older
+     * payment row, a manual reconciliation, a gateway that did not report a
+     * method. "Online" is all that can honestly be said, and it must not fall
+     * through to the not-yet-paid wording below: telling a customer who has
+     * paid in full that payment is outstanding is the exact failure this
+     * whole payment block was added to stop.
+     */
+    (settlement.paid > 0.009
+      ? 'Online'
+      : booking?.paymentMode === 'ZERO'
+        ? 'Cash'
+        : 'Online (not yet paid)');
 
   const paymentTypeLine = settlement.settled
     ? `Prepaid — Rs ${money(settlement.paid)} paid in advance`
@@ -809,7 +845,12 @@ function buildInvoiceHtml({ invoice, booking, customer, seller }) {
 <body style="margin:0;padding:24px 12px;background:#ffffff;">
 <table role="presentation" width="760" align="center" cellpadding="0" cellspacing="0" style="width:760px;max-width:100%;margin:0 auto;">
 
-  ${brandMark({ phone: companyPhone, phoneAlt: seller?.phoneAlt || null })}
+  ${brandMark({
+    phone: companyPhone,
+    phoneAlt: seller?.phoneAlt || null,
+    email: seller?.supportEmail || null,
+    website: seller?.website || null,
+  })}
 
   <!-- Everything below sits inside one ruled box -->
   <tr>

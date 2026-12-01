@@ -37,7 +37,7 @@ Object.assign(process.env, {
   MSG91_BOOKING_UPDATE_TEMPLATE_ID: '6b0e754f5e54ba4013064772',
   MSG91_DRIVER_CONFIRMED_TEMPLATE_ID: '6b0e758353fea74f6e08a6f3',
   MSG91_ADMIN_ALERT_PHONES: '9000000001, 9000000002',
-  MSG91_SMS_VAR_MAX: '60',
+  MSG91_SMS_VAR_MAX: '30', // the production value (DLT's per-variable limit),
 });
 
 const require = createRequire(import.meta.url);
@@ -127,7 +127,7 @@ describe('variable builders — exact order and wording', () => {
     expect(r.error).toBeUndefined();
     expect(r.vars).toEqual({
       var1: 'ABH-2026-001245 Rahul Sharma',
-      var2: '12th Main Rd Bengaluru to Kalaburagi, 22 Nov 7 PM',
+      var2: 'To Kalaburagi, 22 Nov 7 PM',
       var3: 'Swift Dzire CNG',
     });
   });
@@ -137,7 +137,7 @@ describe('variable builders — exact order and wording', () => {
     expect(r.vars).toEqual({
       var1: 'ABH-2026-001245 Rahul Sharma',
       var2: '9876511122',
-      var3: '12th Main Rd Bengaluru to Kalaburagi',
+      var3: '12th Main Rd to Kalaburagi',
       var4: '27 Nov 2026, 7:00 PM',
     });
   });
@@ -147,7 +147,7 @@ describe('variable builders — exact order and wording', () => {
       ...bookingRow({ vehicleClass: 'sedan' }), vehicleName: 'Sedan',
       update: { from: 'swift-dzire-cng', to: 'sedan', total: '3560' },
     });
-    expect(changed.vars.var3).toBe('Vehicle changed to Sedan, fare now Rs 3,560.00');
+    expect(changed.vars.var3).toBe('Vehicle now Sedan, Rs 3,560');
 
     const fareOnly = vars.bookingUpdate({
       ...bookingRow(), update: { from: 'swift-dzire-cng', to: 'swift-dzire-cng', total: '3999.5' },
@@ -168,23 +168,38 @@ describe('variable builders — exact order and wording', () => {
     });
   });
 
-  it('uses the shorter wording instead of cutting, and reports it', () => {
+  it('fits the 30-character DLT limit, keeps date and time, and reports the shorter wording', () => {
     const r = vars.cancellation({
       ...bookingRow({
+        pickupAt: new Date('2026-11-22T04:00:00Z'), // 9:30 AM IST
         pickupAddress: 'Kempegowda International Airport Terminal 2 Departures, Devanahalli, Bengaluru',
         dropAddress: 'Infosys Electronic City Phase 1 Campus Gate 4, Hosur Road, Bengaluru',
       }),
     });
     expect(r.error).toBeUndefined();
     expect(r.compacted).toContain('var2');
-    expect(r.vars.var2.length).toBeLessThanOrEqual(60);
-    expect(r.vars.var2).not.toMatch(/\.\s*,/); // no "Kempegowda Intl." style hard cut
+    expect(r.vars.var2.length).toBeLessThanOrEqual(30);
+    expect(r.vars.var2).toMatch(/22.*9:30\s?AM/);
   });
 
-  it('refuses rather than truncates when nothing fits', () => {
-    const r = vars.cancellation({ ...bookingRow({ guestName: 'A'.repeat(70) }) });
-    expect(r.vars).toBeUndefined();
-    expect(r.error).toMatch(/booking id \+ customer name/);
+  it('never exceeds 30 characters on any template, for long real-world values', () => {
+    const long = bookingRow({
+      guestName: 'Venkatasubramanian Iyer',
+      pickupAddress: 'Kempegowda International Airport Terminal 2, Devanahalli, Bengaluru',
+      dropAddress: 'Sri Chamundeshwari Temple Chamundi Hills, Mysuru',
+      vehicleClass: 'toyota-innova-crysta-7-plus-1',
+    });
+    const results = [
+      vars.cancellation({ ...long, vehicleName: 'Toyota Innova Crysta 7+1' }),
+      vars.adminNewBooking(long),
+      vars.bookingUpdate({ ...long, update: { from: 'sedan', to: 'toyota-innova-crysta-7-plus-1', total: '13999.5' } }),
+      vars.driverConfirmed({ ...long, assignment: { driverName: 'Venkateshwarlu Naidu', driverPhone: '9876543210', vehicleModel: 'Toyota Innova Crysta 2.4 GX', registrationNumber: 'KA 03 MN 4582' } }),
+    ];
+    for (const r of results) {
+      expect(r.error).toBeUndefined();
+      for (const value of Object.values(r.vars)) expect(value.length).toBeLessThanOrEqual(30);
+      expect(r.vars.var1.startsWith('ABH-2026-001245 ')).toBe(true); // booking number never shortened
+    }
   });
 
   it('refuses when a variable is missing', () => {
@@ -195,8 +210,8 @@ describe('variable builders — exact order and wording', () => {
   });
 
   it('strips non-GSM characters (curly quotes, rupee sign)', () => {
-    const r = vars.cancellation({ ...bookingRow({ guestName: 'Rahul ‘Raj’ Sharma' }) });
-    expect(r.vars.var1).toBe("ABH-2026-001245 Rahul 'Raj' Sharma");
+    const r = vars.cancellation({ ...bookingRow({ guestName: 'Raj ‘RK’' }) });
+    expect(r.vars.var1).toBe("ABH-2026-001245 Raj 'RK'");
   });
 });
 
@@ -213,7 +228,7 @@ describe('end to end through notification.job -> MSG91 (stubbed)', () => {
     expect(body.recipients).toEqual([{
       mobiles: '919876511122',
       var1: 'ABH-2026-001245 Rahul Sharma',
-      var2: '12th Main Rd Bengaluru to Kalaburagi, 22 Nov 7 PM',
+      var2: 'To Kalaburagi, 22 Nov 7 PM',
       var3: 'Swift Dzire CNG',
     }]);
   });
@@ -243,7 +258,7 @@ describe('end to end through notification.job -> MSG91 (stubbed)', () => {
     }));
     expect(sent).toHaveLength(1);
     expect(sent[0].body.template_id).toBe('6b0e754f5e54ba4013064772');
-    expect(sent[0].body.recipients[0].var3).toBe('Vehicle changed to Sedan, fare now Rs 3,560.00');
+    expect(sent[0].body.recipients[0].var3).toBe('Vehicle now Sedan, Rs 3,560');
   });
 
   it('driver confirmed: template 6b0e7583..., driver and car from the allocation', async () => {
