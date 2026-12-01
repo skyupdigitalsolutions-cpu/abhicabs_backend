@@ -585,26 +585,62 @@ const TERMS = [
  * Width is set in HTML as well as CSS: Outlook ignores the style attribute on
  * images and would otherwise render the file at its native pixel size.
  */
-function brandMark() {
+/**
+ * @param {object} [support]  { phone, phoneAlt } — printed opposite the logo.
+ *
+ * LOGO LEFT, SUPPORT NUMBER RIGHT.
+ *
+ * A centred wordmark with the number buried in the terms meant that a rider
+ * with a driver who had not turned up was scrolling to the bottom of a fare
+ * breakdown to find someone to call. The number belongs in the first inch of
+ * the document, which is the part that survives a phone's preview pane and a
+ * printed page folded in half.
+ *
+ * Two cells of one table, not floats or flexbox: Outlook supports neither,
+ * and a float-based header collapses into a stack there. `align` is set as an
+ * HTML attribute as well as in CSS for the same reason the image width is.
+ */
+function brandMark(support = {}) {
   const url = env.billing?.logoUrl;
+  const phone = support.phone || env.company?.phone || null;
+  const phoneAlt = support.phoneAlt || null;
 
-  if (url) {
+  const logo = url
+    ? `<img src="${esc(url)}" alt="ABHICABS" width="210"
+            style="display:block;width:210px;max-width:100%;height:auto;border:0;outline:none;text-decoration:none;">`
+    : `<div style="font:700 28px/1 Arial,Helvetica,sans-serif;color:${INK};letter-spacing:.02em;">
+         <span style="color:${GOLD};">A</span>BHI<span style="color:${GOLD};">CABS</span>
+       </div>
+       <div style="font:400 7.5px/1.8 Arial,Helvetica,sans-serif;color:#8a8a8a;letter-spacing:.42em;">RIDE WITH TRUST</div>`;
+
+  /*
+   * No number configured — the header falls back to the old centred mark
+   * rather than rendering a lopsided row with an empty right-hand cell.
+   */
+  if (!phone) {
     return `
   <tr>
-    <td align="center" style="padding:0 0 14px;">
-      <img src="${esc(url)}" alt="ABHICABS" width="260"
-           style="display:block;width:260px;max-width:70%;height:auto;border:0;outline:none;text-decoration:none;margin:0 auto;">
-    </td>
+    <td align="center" style="padding:0 0 14px;">${logo}</td>
   </tr>`;
   }
 
   return `
   <tr>
-    <td align="center" style="padding:0 0 14px;">
-      <div style="font:700 32px/1 Arial,Helvetica,sans-serif;color:${INK};letter-spacing:.02em;">
-        <span style="color:${GOLD};">A</span>BHI<span style="color:${GOLD};">CABS</span>
-      </div>
-      <div style="font:400 8px/1.8 Arial,Helvetica,sans-serif;color:#8a8a8a;letter-spacing:.42em;">RIDE WITH TRUST</div>
+    <td style="padding:0 0 14px;">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+        <tr>
+          <td align="left" valign="middle" style="text-align:left;">${logo}</td>
+          <td align="right" valign="middle" style="text-align:right;">
+            <div style="font:400 10px/1.5 Arial,Helvetica,sans-serif;color:#8a8a8a;letter-spacing:.12em;text-transform:uppercase;">Need help?</div>
+            <div style="font:700 15px/1.5 Arial,Helvetica,sans-serif;color:${INK};white-space:nowrap;">${esc(phone)}</div>
+            ${
+              phoneAlt
+                ? `<div style="font:700 15px/1.5 Arial,Helvetica,sans-serif;color:${INK};white-space:nowrap;">${esc(phoneAlt)}</div>`
+                : ''
+            }
+          </td>
+        </tr>
+      </table>
     </td>
   </tr>`;
 }
@@ -722,6 +758,30 @@ function buildInvoiceHtml({ invoice, booking, customer, seller }) {
    * is a different question from how much is outstanding. A driver reads
    * this row to know whether to expect anything at all.
    */
+  /*
+   * PAYMENT MODE — the booking's own `payment_mode` column.
+   *
+   * Distinct from Payment Type below, and the two are easy to confuse, so:
+   *
+   *   Payment Mode  how the booking was SOLD. Chosen at checkout, fixed for
+   *                 the life of the booking, and the thing that decides what
+   *                 the gateway is allowed to charge and when.
+   *   Payment Type  what actually HAPPENED. Moves as money lands.
+   *
+   * A booking sold as FULL that the rider never paid shows "Full payment at
+   * booking" against "Online (payment pending)" — which is exactly the pair
+   * ops needs to see to know something went wrong, and the reason printing
+   * only one of them would hide it.
+   */
+  const PAYMENT_MODE_LABEL = {
+    ZERO: 'Pay after the ride',
+    PARTIAL: 'Advance at booking, balance after the ride',
+    FULL: 'Full payment at booking',
+  };
+  const paymentModeLine = booking?.paymentMode
+    ? PAYMENT_MODE_LABEL[booking.paymentMode] || String(booking.paymentMode)
+    : null;
+
   const paymentTypeLine = settlement.settled
     ? `Prepaid — Rs ${money(settlement.paid)} paid in advance`
     : settlement.paid > 0.009
@@ -752,7 +812,7 @@ function buildInvoiceHtml({ invoice, booking, customer, seller }) {
 <body style="margin:0;padding:24px 12px;background:#ffffff;">
 <table role="presentation" width="760" align="center" cellpadding="0" cellspacing="0" style="width:760px;max-width:100%;margin:0 auto;">
 
-  ${brandMark()}
+  ${brandMark({ phone: companyPhone, phoneAlt: seller?.phoneAlt || null })}
 
   <!-- Everything below sits inside one ruled box -->
   <tr>
@@ -924,6 +984,7 @@ function buildInvoiceHtml({ invoice, booking, customer, seller }) {
         <tr>
           <td style="padding:12px 18px 4px;">
             <table role="presentation" cellpadding="0" cellspacing="0" width="100%">
+              ${paymentModeLine ? kv('Payment Mode:', esc(paymentModeLine)) : ''}
               ${kv('Payment Type:', esc(paymentTypeLine))}
               ${kv(
                 'Amount to collect:',
@@ -1070,6 +1131,12 @@ function buildInvoiceText({ invoice, booking }) {
         ? [`Drop Date    ${dayOnly(booking.dropAt)}`]
         : []),
     `Km Limit     ${kmLimitLine(booking || {}) || '—'}`,
+    '',
+    `Payment Mode ${
+      { ZERO: 'Pay after the ride', PARTIAL: 'Advance at booking, balance after the ride', FULL: 'Full payment at booking' }[
+        booking?.paymentMode
+      ] || booking?.paymentMode || '—'
+    }`,
     '',
     `Final Amount Rs. ${total}`,
     `Amount Paid  Rs. ${money(paid)}`,
