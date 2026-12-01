@@ -81,6 +81,29 @@ const BOOKING_SELECT = {
   },
   corporate: { select: { id: true, companyName: true, gstin: true, billingCycle: true } },
   city: { select: { id: true, name: true, state: true } },
+  /*
+   * WHAT WAS PAID, AND HOW.
+   *
+   * advancePaid / balanceDue above are counters moved by the capture webhook;
+   * these rows are the captures themselves. The receipt prints "Paid by UPI on
+   * 29 Nov 2026 · Ref pay_…" from them, and paymentState reads them as a
+   * second opinion when a capture has landed but the counter has not caught up.
+   *
+   * Deliberately NOT the whole Payment row: no rawResponse (a full gateway
+   * payload), no payer contact, no share URL. Only what a receipt prints.
+   */
+  payments: {
+    select: {
+      amount: true,
+      status: true,
+      method: true,
+      provider: true,
+      providerPaymentId: true,
+      paidAt: true,
+      createdAt: true,
+    },
+    orderBy: { createdAt: 'desc' },
+  },
 };
 
 /**

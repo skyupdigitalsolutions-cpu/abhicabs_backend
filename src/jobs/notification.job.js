@@ -363,7 +363,36 @@ const PUSH = {
  * "Booking confirmed" twice, hours apart, with the fare breakdown arriving
  * long after the text that quoted the fare.
  */
-const EMAIL_TYPES = new Set(['BOOKING_RECEIVED']);
+/*
+ * ---------------------------------------------------------------------------
+ * WHY THE EMAIL IS NO LONGER PART OF BOOKING_RECEIVED
+ * ---------------------------------------------------------------------------
+ * The push and the SMS want to go out the instant the rider finishes booking.
+ * The EMAIL does not, and that difference is the second half of the
+ * "paid in full, but the mail says payment due" bug.
+ *
+ * A prepaid booking has to exist before Razorpay checkout can open — payment
+ * .service.createOrder takes a bookingId — so BOOKING_CREATED always fires
+ * BEFORE the rider pays. An email composed at that moment reads advancePaid=0
+ * and balanceDue=total, which is true for about a minute and wrong for the
+ * rest of the booking's life. The push says "booking confirmed" and needs no
+ * payment figures; the email is the durable fare record and needs them right.
+ *
+ * So BOOKING_RECEIPT is its own email-only type, enqueued twice on purpose:
+ *
+ *   - on BOOKING_CREATED, DELAYED (immediately for a pay-after-ride booking,
+ *     which has nothing to wait for);
+ *   - on PAYMENT_RECEIVED, immediately, so someone who pays in twenty seconds
+ *     is not kept waiting for the delay to expire.
+ *
+ * Both carry the same runOnce key, so whichever arrives first sends and the
+ * other is skipped. Exactly one email, composed after the money has landed in
+ * the overwhelming majority of cases, and never two.
+ */
+const EMAIL_TYPES = new Set(['BOOKING_RECEIPT']);
+
+/** Types that have no SMS/WhatsApp leg and no push — the email IS the job. */
+const EMAIL_ONLY_TYPES = new Set(['BOOKING_RECEIPT']);
 
 /**
  * The confirmation email.
@@ -399,6 +428,31 @@ async function sendConfirmationEmail(bookingId) {
         paymentMode: true,
         fareBasis: true,
         guestName: true,
+        /*
+         * THE PAYMENTS, not just the counters.
+         *
+         * advancePaid / balanceDue are moved by the capture webhook, which can
+         * land after this email is composed — that gap is why a rider who paid
+         * through Razorpay was mailed a document saying the full fare was
+         * still due. paymentState reads these rows as a second opinion and
+         * takes whichever figure is higher, so a capture that has been written
+         * but not yet rolled into the counter still reads as paid.
+         *
+         * Also supplies the method, date and gateway reference printed under
+         * "Amount Paid" — the line a rider matches against their statement.
+         */
+        payments: {
+          select: {
+            amount: true,
+            status: true,
+            method: true,
+            provider: true,
+            providerPaymentId: true,
+            paidAt: true,
+            createdAt: true,
+          },
+          orderBy: { createdAt: 'desc' },
+        },
         customer: { select: { user: { select: { name: true, email: true } } } },
       },
     });
@@ -420,6 +474,50 @@ async function sendConfirmationEmail(bookingId) {
  */
 async function handle(job) {
   const { type, bookingId, to, extra = {} } = job.data;
+
+  /*
+   * EMAIL-ONLY TYPES SHORT-CIRCUIT HERE.
+   *
+   * They have no TEMPLATES entry — no DLT template, no channel, no push copy —
+   * so the lookup below would throw. The runOnce claim is still taken, on the
+   * type's own key, which is what makes the two producers of BOOKING_RECEIPT
+   * (the delayed one from booking, the immediate one from the capture)
+   * collapse into a single send.
+   */
+  if (EMAIL_ONLY_TYPES.has(type)) {
+    const outcome = await runOnce(
+      `notif:${type}:${bookingId}`,
+      'notifications',
+      async (tx) => {
+        const exists = await tx.booking.findUnique({
+          where: { id: bookingId },
+          select: { bookingNumber: true },
+        });
+        if (!exists) throw new Error(`[notification] booking ${bookingId} not found`);
+        return { bookingNumber: exists.bookingNumber, recordedAt: new Date().toISOString() };
+      },
+      job.data,
+    );
+
+    if (outcome.skipped) {
+      console.log(`[notification] ${type} for booking …${String(bookingId).slice(-6)} already sent — skipped`);
+      return { skipped: true };
+    }
+
+    // After the claim committed, exactly as the main path does. The send is
+    // best-effort: sendBookingConfirmedEmail never throws, so a provider
+    // outage cannot fail the job and have BullMQ redeliver it into a skip.
+    const emailResult = await sendConfirmationEmail(bookingId);
+    console.log(
+      `[notification] ${type} ${outcome.result.bookingNumber} -> email ` +
+        (emailResult?.skipped ? emailResult.reason : emailResult?.failed ? 'FAILED' : 'sent'),
+    );
+    return {
+      emailed: !!(emailResult && !emailResult.skipped && !emailResult.failed),
+      bookingNumber: outcome.result.bookingNumber,
+    };
+  }
+
   const tpl = TEMPLATES[type];
   if (!tpl) throw new Error(`[notification] unknown type "${type}"`);
 

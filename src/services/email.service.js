@@ -395,14 +395,29 @@ async function sendBookingConfirmedEmail({ to, name, booking = {}, seller }) {
     const bookingNumber = booking.bookingNumber ?? '';
     const total = formatAmount(booking.finalFare ?? booking.estimatedFare);
 
-    const result = await getProvider().send({
-      to,
-      subject: total
-        ? `Booking ${bookingNumber} confirmed — ${total}`
-        : `Booking ${bookingNumber} confirmed`,
-      text,
-      html,
-    });
+    /*
+     * THE SUBJECT LINE SAYS WHETHER IT IS PAID.
+     *
+     * "Booking ABH-2026-001278 confirmed — ₹17,950.00" is what a rider who
+     * has just paid in full reads as a bill, in the inbox list, before they
+     * open anything. One word fixes it, and it has to come from the same
+     * derivation the body uses or the subject and the document can disagree.
+     */
+    const { paymentState } = require('./paymentState');
+    const pay = paymentState(booking);
+
+    let subject;
+    if (!total) {
+      subject = `Booking ${bookingNumber} confirmed`;
+    } else if (pay.settled) {
+      subject = `Booking ${bookingNumber} confirmed — ${total} paid`;
+    } else if (pay.partlyPaid) {
+      subject = `Booking ${bookingNumber} confirmed — ${formatAmount(pay.due)} due`;
+    } else {
+      subject = `Booking ${bookingNumber} confirmed — ${total}`;
+    }
+
+    const result = await getProvider().send({ to, subject, text, html });
 
     console.log(`[mail] booking ${bookingNumber} confirmation sent to ${maskEmail(to)} (${result.messageId})`);
     return { ...result, to: maskEmail(to) };

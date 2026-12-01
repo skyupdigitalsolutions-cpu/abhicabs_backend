@@ -807,6 +807,29 @@ async function completeTrip(bookingId, actor, meta, { finalFare = null, odometer
           bookingNumber: true, tripType: true, vehicleClass: true,
           pickupAddress: true, dropAddress: true, pickupAt: true,
           distanceKm: true, finalFare: true, estimatedFare: true,
+          /*
+           * The receipt's Trip Detail, Km Limit, Inclusion and Payment Terms
+           * rows are all read off the booking's FROZEN fareBasis — the rates
+           * and allowances this trip was actually sold on. Without these the
+           * rows silently vanish from the emailed copy while the one the app
+           * downloads (which goes through BOOKING_SELECT) still shows them.
+           */
+          stops: true, returnAt: true, dropAt: true, fareBasis: true, meta: true,
+          /*
+           * The receipt now prints Invoice Amount / Amount Paid / Balance Due.
+           * Without these four the block renders a zero against the full fare
+           * and tells a rider who settled at ARRIVED that they still owe the
+           * trip — the same failure the confirmation email had.
+           */
+          advancePaid: true, balanceDue: true, paymentMode: true,
+          payments: {
+            select: {
+              amount: true, status: true, method: true,
+              provider: true, providerPaymentId: true,
+              paidAt: true, createdAt: true,
+            },
+            orderBy: { createdAt: 'desc' },
+          },
           customer: { select: { user: { select: { name: true, email: true, phone: true } } } },
         },
       });

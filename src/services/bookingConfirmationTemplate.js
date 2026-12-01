@@ -57,6 +57,14 @@ const {
   LINE: BOX_LINE,
 } = require('./invoiceTemplate');
 
+/*
+ * Payment truth is derived in ONE place, shared with the receipt. See
+ * paymentState.js: the old inline logic here guarded on a FORMATTED string,
+ * and money(0) is "₹0.00" — truthy — so a booking paid in full through
+ * Razorpay printed "₹0.00 is due at the end of the trip".
+ */
+const { paymentState, paymentSentence, statusLabel } = require('./paymentState');
+
 const AMBER = '#FFC007';
 const INK = '#1a1a1a';
 const MUTED = '#6b6b6b';
@@ -181,8 +189,18 @@ function model({ booking = {}, name, seller }) {
   const total = money(booking.finalFare ?? booking.estimatedFare);
 
   const discount = fareBasis.discount || null;
-  const payLater = booking.paymentMode === 'ZERO';
-  const advanceNum = Number(booking.advancePaid ?? 0);
+
+  /*
+   * WHAT HAS ACTUALLY BEEN PAID, as numbers.
+   *
+   * Replaces three inline branches that read booking.paymentMode,
+   * booking.advancePaid and booking.balanceDue directly. Two of them were
+   * wrong: the "paid in advance" branch tested a formatted string for
+   * truthiness (money(0) === "₹0.00"), and nothing recomputed the balance, so
+   * a booking whose capture had landed but whose balanceDue column had not yet
+   * been corrected told the rider they still owed the whole fare.
+   */
+  const pay = paymentState(booking);
 
   /* ---- route ---- */
 
@@ -265,20 +283,18 @@ function model({ booking = {}, name, seller }) {
 
   /* ---- payment ---- */
 
-  let paymentLine;
-  if (payLater) {
-    paymentLine = total
-      ? `Pay ${total} to the driver at the end of the trip, plus any extras below.`
-      : 'Payable to the driver at the end of the trip.';
-  } else if (advanceNum > 0) {
-    const paid = money(booking.advancePaid);
-    const due = money(booking.balanceDue);
-    paymentLine = due
-      ? `${paid} paid in advance. ${due} is due at the end of the trip, plus any extras below.`
-      : `${paid} paid in advance.`;
-  } else {
-    paymentLine = total ? `${total} payable for this booking.` : 'Payment pending.';
-  }
+  const paymentLine = paymentSentence(pay, (n) => money(n) || '₹0.00', 'CONFIRMATION');
+
+  /*
+   * The three figures, as fare-table rows under the total.
+   *
+   * The sentence above is the human version; these are the ones a rider
+   * scans for. Shown only once money has moved or is owed on a priced
+   * booking — on a pay-after-ride booking with nothing captured, "Paid ₹0.00"
+   * adds a row and no information, and the sentence already says to pay the
+   * driver.
+   */
+  const showPaymentRows = pay.total > 0 && (pay.paid > 0 || !pay.payLater);
 
   /* ---- extras ---- */
 
@@ -368,7 +384,9 @@ function model({ booking = {}, name, seller }) {
     lines,
     discountRow,
     adjustmentRow,
+    pay,
     paymentLine,
+    showPaymentRows,
     extras,
     terms,
     support,
@@ -465,6 +483,43 @@ function buildBookingConfirmationHtml({ booking, name, seller, brand = 'AbhiCabs
       )
     : '';
 
+  /*
+   * Paid / balance, directly under the total.
+   *
+   * The sub-label under "Amount Paid" names the method, the date and the
+   * gateway reference when we have them. That line is what turns a number
+   * into something a rider can reconcile against their bank statement — and
+   * it is the first thing asked for in a "but I already paid" ticket.
+   */
+  const paidLine = m.showPaymentRows
+    ? fareRow(
+        `Amount Paid${
+          m.pay.paid > 0 && (m.pay.method || m.pay.paidOn || m.pay.reference)
+            ? `<div style="font-size:10px;color:${MUTED};padding-top:3px;">${esc(
+                [
+                  m.pay.method ? `Paid by ${m.pay.method}` : 'Paid online',
+                  m.pay.paidOn ? `on ${m.pay.paidOn}` : null,
+                  m.pay.reference ? `· Ref ${m.pay.reference}` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' '),
+              )}</div>`
+            : ''
+        }`,
+        '',
+        esc(`− ${money(m.pay.paid) || '₹0.00'}`),
+      )
+    : '';
+
+  const balanceLine = m.showPaymentRows
+    ? fareRow(
+        m.pay.settled ? 'Balance Due' : 'Balance Payable',
+        '',
+        esc(money(m.pay.due) || '₹0.00'),
+        { bold: true, topRule: true },
+      )
+    : '';
+
   /* Numeric total for the words line. m.total is already formatted. */
   const totalNum = Number(booking.finalFare ?? booking.estimatedFare ?? 0);
 
@@ -474,6 +529,7 @@ function buildBookingConfirmationHtml({ booking, name, seller, brand = 'AbhiCabs
     ['Car Type:', classLabel(booking.vehicleClass)],
     ['Trip Type:', TRIP_TYPE_LABEL[booking.tripType] || booking.tripType],
     ['Status:', m.isFinal ? 'Completed' : 'Confirmed'],
+    ['Payment Status:', statusLabel(m.pay)],
   ].filter((r) => r[1]);
 
   return `<!DOCTYPE html>
@@ -548,6 +604,8 @@ function buildBookingConfirmationHtml({ booking, name, seller, brand = 'AbhiCabs
         ${discountLine}
         ${adjustmentLine}
         ${totalLine}
+        ${paidLine}
+        ${balanceLine}
       </table>
 
       ${
@@ -656,6 +714,10 @@ function buildBookingConfirmationText({ booking, name, seller, brand = 'AbhiCabs
     out.push(`  ${m.adjustmentRow.label}: ${m.adjustmentRow.amount}`);
   }
   if (m.total) out.push(`  ${m.isFinal ? 'Total Amount' : 'Estimated Total'}: ${m.total} (inclusive of taxes)`);
+  if (m.showPaymentRows) {
+    out.push(`  Amount Paid: ${money(m.pay.paid) || '₹0.00'}`);
+    out.push(`  ${m.pay.settled ? 'Balance Due' : 'Balance Payable'}: ${money(m.pay.due) || '₹0.00'}`);
+  }
   out.push('');
 
   out.push(`Payment: ${m.paymentLine}`, '');

@@ -20,6 +20,19 @@
 const { bus, EVENTS } = require('../lib/events');
 const { QUEUE, enqueue } = require('./index');
 
+/**
+ * How long the confirmation email waits for a prepaid booking's capture.
+ *
+ * Three minutes covers an unhurried Razorpay checkout plus webhook delivery.
+ * It is only a ceiling — the PAYMENT_RECEIVED trigger releases the email the
+ * moment the money is confirmed, so the rider who pays in twenty seconds has
+ * their mail in twenty seconds. The delay is what protects the rider who is
+ * still typing their UPI PIN, and the one who abandons checkout entirely.
+ *
+ * Read from the environment so tuning it is not a deploy of changed code.
+ */
+const RECEIPT_EMAIL_DELAY_MS = Number(process.env.BOOKING_RECEIPT_EMAIL_DELAY_MS || 180000);
+
 let wired = false;
 
 function wire() {
@@ -42,6 +55,30 @@ function wire() {
       bookingId: p.bookingId,
       to: null,
     });
+
+    /*
+     * The confirmation EMAIL, deliberately behind the push and the SMS.
+     *
+     * A prepaid booking must exist before Razorpay checkout can open, so this
+     * event always fires BEFORE the rider pays. Composing the email now reads
+     * advancePaid=0 and mails a paid customer a demand for the full fare —
+     * the bug this delay exists to close.
+     *
+     * ZERO (pay after the ride) has nothing to wait for and goes immediately.
+     * Everything else waits out the window in which the capture webhook
+     * normally lands; a rider who pays faster than that is covered by the
+     * PAYMENT_RECEIVED trigger below, and runOnce guarantees only one of the
+     * two actually sends.
+     *
+     * If the rider abandons checkout the delay simply expires and the email
+     * goes out saying what is payable, which is the correct message.
+     */
+    add(
+      QUEUE.NOTIFICATIONS,
+      'booking-receipt',
+      { type: 'BOOKING_RECEIPT', bookingId: p.bookingId, to: null },
+      { delay: p.paymentMode === 'ZERO' ? 0 : RECEIPT_EMAIL_DELAY_MS },
+    );
   });
 
   bus.on(EVENTS.BOOKING_CONFIRMED, (p) => {
@@ -77,14 +114,29 @@ function wire() {
       purpose: p.purpose,
       amount: p.amount,
     });
+
+    /*
+     * The money has landed — no reason to keep the rider waiting for the
+     * delayed copy above. Same type, same booking, so the same runOnce key:
+     * this one wins the claim and the delayed job finds it taken and skips.
+     *
+     * A standalone collection has no booking behind it and nothing to mail.
+     */
+    if (p.bookingId) {
+      add(QUEUE.NOTIFICATIONS, 'booking-receipt', {
+        type: 'BOOKING_RECEIPT',
+        bookingId: p.bookingId,
+        to: null,
+      });
+    }
   });
 
   console.log('[queues] producers wired to event bus');
 }
 
-function add(queueName, jobName, data) {
+function add(queueName, jobName, data, opts = {}) {
   // Fire-and-forget. A failed enqueue must not break the emitting request.
-  enqueue(queueName, jobName, data).catch((err) => {
+  enqueue(queueName, jobName, data, opts).catch((err) => {
     console.error(`[queues] enqueue ${queueName}:${jobName} failed: ${err.message}`);
   });
 }

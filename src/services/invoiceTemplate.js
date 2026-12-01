@@ -65,6 +65,7 @@
  */
 
 const env = require('../config/env');
+const { paymentState, paymentSentence, statusLabel } = require('./paymentState');
 
 /** HTML-escape. Every interpolated value goes through this. */
 function esc(v) {
@@ -123,6 +124,281 @@ const TRIP_TYPE = {
   AIRPORT: 'Airport transfer',
   HOURLY: 'Local rental',
 };
+
+/* ------------------------------------------------------------------ *
+ * The rows the client asked for
+ *
+ * Trip Detail, Reporting time, Km Limit, Inclusion, Payment Terms — the
+ * shape an outstation operator's rate sheet uses, and the one AbhiCabs'
+ * customers are used to reading.
+ *
+ * EVERY VALUE BELOW COMES FROM THE BOOKING'S OWN FROZEN fareBasis, never
+ * from the live rate card and never from a default invented here. A receipt
+ * that quotes an extra-km rate the trip was not sold on is worse than one
+ * that omits the line, so anything the snapshot cannot justify is simply not
+ * printed. That is why there is no "state tax approx Rs 900" row: no such
+ * figure is computed anywhere in this system, and inventing one would put a
+ * number on a document a customer can hold us to.
+ * ------------------------------------------------------------------ */
+
+/**
+ * States and union territories, so a city can be picked out of a formatted
+ * address. Google returns "…, Shaikpet, Hyderabad, Telangana 500104, India";
+ * the trip line wants "Hyderabad".
+ */
+const IN_REGIONS = new Set(
+  [
+    'andhra pradesh', 'arunachal pradesh', 'assam', 'bihar', 'chhattisgarh', 'goa',
+    'gujarat', 'haryana', 'himachal pradesh', 'jharkhand', 'karnataka', 'kerala',
+    'madhya pradesh', 'maharashtra', 'manipur', 'meghalaya', 'mizoram', 'nagaland',
+    'odisha', 'punjab', 'rajasthan', 'sikkim', 'tamil nadu', 'telangana', 'tripura',
+    'uttar pradesh', 'uttarakhand', 'west bengal', 'andaman and nicobar islands',
+    'chandigarh', 'dadra and nagar haveli and daman and diu', 'delhi', 'jammu and kashmir',
+    'ladakh', 'lakshadweep', 'puducherry', 'india', 'bharat',
+  ].map((s) => s),
+);
+
+/**
+ * "Hyderabad" out of a full formatted address.
+ *
+ * Walks the comma segments from the end, discarding the country, the state
+ * (with or without a PIN stuck to it) and bare PINs, and returns the first
+ * real place name left. Falls back to the whole address rather than to an
+ * empty string — a long trip line beats a blank one.
+ */
+function cityOf(address) {
+  if (!address) return null;
+  const parts = String(address)
+    .split(',')
+    .map((p) => p.replace(/\b\d{6}\b/g, '').trim())
+    .filter(Boolean);
+
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    const p = parts[i];
+    if (IN_REGIONS.has(p.toLowerCase())) continue;
+    if (/^\d+$/.test(p)) continue;
+    return p;
+  }
+  return parts[0] || String(address);
+}
+
+/**
+ * "Hyderabad → Bangalore → Hyderabad (Round Trip)".
+ *
+ * A round trip returns to where it started, so the origin is repeated at the
+ * end — that is what tells a reader at a glance that the car comes back, and
+ * it is the difference between this line and the one-way one.
+ */
+function tripDetailLine(booking = {}) {
+  const from = cityOf(booking.pickupAddress);
+  const to = cityOf(booking.dropAddress);
+
+  const stops = Array.isArray(booking.stops) ? booking.stops : [];
+  const via = stops.map((s) => cityOf(s && s.address)).filter(Boolean);
+
+  const type = booking.tripType;
+
+  if (type === 'HOURLY') {
+    const label = booking.fareBasis?.components?.meta?.packageLabel;
+    return from ? `${from} (Local Rental${label ? ` — ${label}` : ''})` : null;
+  }
+
+  if (!from) return null;
+
+  const legs = [from, ...via];
+  if (to) legs.push(to);
+  if (type === 'ROUND_TRIP') legs.push(from);
+
+  const suffix =
+    type === 'ROUND_TRIP'
+      ? ' (Round Trip)'
+      : type === 'AIRPORT'
+        ? ' (Airport Transfer)'
+        : ' (One-way Drop)';
+
+  return `${legs.join(' → ')}${suffix}`;
+}
+
+/** "Dzire or similar (AC)". Ops can override per booking via meta.carTypeLabel. */
+function carTypeLine(booking = {}) {
+  const override = booking.meta?.carTypeLabel;
+  if (override) return String(override);
+
+  const cls = booking.vehicleClass;
+  if (!cls) return null;
+
+  const pretty = String(cls)
+    .replace(/[_-]+/g, ' ')
+    .trim()
+    .split(' ')
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+    .join(' ');
+
+  return `${pretty} or similar (AC)`;
+}
+
+/**
+ * "1150 km Pick-up to Pick-up" / "546 km Pick-up to Drop".
+ *
+ * The qualifier is not decoration: on a round trip the meter runs from the
+ * pickup point back to the pickup point, and a customer who reads "546 km"
+ * without it will argue the return leg was not in the quote.
+ */
+function kmLimitLine(booking = {}) {
+  const meta = booking.fareBasis?.components?.meta || {};
+
+  if (meta.rental) {
+    if (meta.includedKm) {
+      return `${meta.includedKm} km${meta.includedHours ? ` / ${meta.includedHours} hrs` : ''} (Km limit starts from the pickup point)`;
+    }
+    return null;
+  }
+
+  const km = Number(meta.billableKm ?? booking.distanceKm ?? 0);
+  if (!Number.isFinite(km) || km <= 0) return null;
+
+  const rounded = Math.round(km);
+  return booking.tripType === 'ROUND_TRIP'
+    ? `${rounded} km Pick-up to Pick-up`
+    : `${rounded} km Pick-up to Drop`;
+}
+
+/** "29 Nov 2026 09:45 PM" — the pickup instant, which is the reporting time. */
+function reportingTime(value) {
+  if (!value) return null;
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return null;
+  const date = d.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+  const time = d
+    .toLocaleString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    })
+    .toUpperCase();
+  return `${date} ${time}`;
+}
+
+/** "29 Nov 2026" — a return or drop date carries no meaningful time. */
+function dayOnly(value) {
+  if (!value) return null;
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+}
+
+/**
+ * What the fare covers, as bullets.
+ *
+ * ONLY WHAT THIS BOOKING'S SNAPSHOT ACTUALLY INCLUDES. The reference sheets
+ * list things like "Trip includes: State tax, Toll tax, Parking" — AbhiCabs
+ * charges all three at actuals, and its own terms say so two blocks further
+ * down. Printing them as inclusions would have the same document promise and
+ * disclaim the same charge.
+ *
+ * Marketing inclusions with no data behind them ("New Car Promise", "Cab with
+ * Luggage Carrier", "Diesel Car Guarantee") come from `booking.meta.inclusions`
+ * — a list of strings, or {text, highlight} to render one in red, the way the
+ * reference sheets emphasise theirs. Nothing is hardcoded: a promise the
+ * system cannot verify must be a deliberate entry by ops, not a default.
+ */
+function inclusionList(booking = {}) {
+  const quote = booking.fareBasis?.components || {};
+  const meta = quote.meta || {};
+  const snap = quote.configSnapshot || {};
+  const out = [];
+
+  const km = Number(meta.billableKm ?? booking.distanceKm ?? 0);
+  if (meta.rental) {
+    if (meta.includedKm) {
+      out.push({
+        text: `${meta.includedKm} km${meta.includedHours ? ` and ${meta.includedHours} hours` : ''} (included in this package)`,
+      });
+    }
+  } else if (km > 0) {
+    out.push({ text: `${Math.round(km)} km (total km for which the bill is generated)` });
+  }
+
+  const days = Number(meta.days ?? 0);
+  if (days > 0) out.push({ text: `${days} calendar day${days === 1 ? '' : 's'}` });
+
+  const bata = Number(snap.driverAllowance ?? 0);
+  if (bata > 0 && !meta.allowancesExempt && days > 0) {
+    out.push({ text: `Day Driver BATA for ${days} day${days === 1 ? '' : 's'}` });
+  }
+
+  // Charged on the fare, so it IS included — unlike the night allowance that
+  // only becomes payable if the trip runs late, which is a Payment Term.
+  if (meta.isNight && Number(snap.nightAllowance ?? 0) > 0) {
+    out.push({ text: 'Night allowance (already included in the fare above)' });
+  }
+
+  for (const item of Array.isArray(booking.meta?.inclusions) ? booking.meta.inclusions : []) {
+    if (typeof item === 'string' && item.trim()) out.push({ text: item.trim() });
+    else if (item && typeof item.text === 'string' && item.text.trim()) {
+      out.push({ text: item.text.trim(), highlight: !!item.highlight });
+    }
+  }
+
+  return out;
+}
+
+/**
+ * The lettered settlement terms: what is collected now, and what moves the
+ * number later. Each clause is omitted unless the frozen snapshot carries the
+ * rate it quotes.
+ */
+function paymentTermsList(booking = {}, settlement = {}, gstRatePct = 0) {
+  const quote = booking.fareBasis?.components || {};
+  const meta = quote.meta || {};
+  const snap = quote.configSnapshot || {};
+  const out = [];
+
+  const km = Math.round(Number(meta.billableKm ?? booking.distanceKm ?? 0));
+
+  if (meta.rental) {
+    const perKm = Number(snap.rentalExtraPerKm ?? snap.perKm ?? 0);
+    const perHr = Number(snap.rentalExtraPerHour ?? snap.hourlyRate ?? 0);
+    if (perKm > 0 && meta.includedKm) {
+      out.push(`Distance beyond the included ${meta.includedKm} km is charged at Rs. ${money(perKm)}/km.`);
+    }
+    if (perHr > 0 && meta.includedHours) {
+      out.push(`Time beyond the included ${meta.includedHours} hours is charged at Rs. ${money(perHr)} per hour.`);
+    }
+  } else {
+    const perKm = Number(snap.perKm ?? 0);
+    if (perKm > 0 && km > 0) {
+      out.push(`Distance travelled beyond ${km} km will be charged at Rs. ${money(perKm)}/km.`);
+    }
+  }
+
+  out.push(
+    'Tolls, parking charges, state permits and entry fees are payable at actuals and are not included in the amount above. Please collect the receipt for these from the driver.',
+  );
+
+  const nightAllowance = Number(snap.nightAllowance ?? 0);
+  if (nightAllowance > 0 && snap.nightWindow && !meta.allowancesExempt && !meta.isNight) {
+    out.push(
+      `For night driving between ${snap.nightWindow}, an allowance of Rs. ${money(nightAllowance)} per night is payable to the driver.`,
+    );
+  }
+
+  const rate = Number(gstRatePct ?? 0);
+  if (rate > 0) out.push(`Add ${rate % 1 === 0 ? rate : rate.toFixed(2)}% GST on all extras.`);
+
+  return out;
+}
 
 /* ------------------------------------------------------------------ *
  * Amount in words
@@ -202,6 +478,51 @@ function kv(label, value) {
     <td valign="top" style="padding:3px 12px 3px 0;font:700 12px/1.6 Arial,Helvetica,sans-serif;color:${INK};white-space:nowrap;">${esc(label)}</td>
     <td valign="top" style="padding:3px 0;font:400 12px/1.6 Arial,Helvetica,sans-serif;color:${INK};">${value}</td>
   </tr>`;
+}
+
+/**
+ * Same pair, emphasised.
+ *
+ * The reporting time is the one line on this document a driver can get wrong
+ * in a way the customer feels, so it is the one line that is allowed colour.
+ * Everything else stays ink — a receipt where four things shout says nothing.
+ */
+const ALERT = '#c0392b';
+function kvAlert(label, value) {
+  return `
+  <tr>
+    <td valign="top" style="padding:3px 12px 3px 0;font:700 12px/1.6 Arial,Helvetica,sans-serif;color:${INK};white-space:nowrap;">${esc(label)}</td>
+    <td valign="top" style="padding:3px 0;font:700 12px/1.6 Arial,Helvetica,sans-serif;color:${ALERT};">${value}</td>
+  </tr>`;
+}
+
+/** Bulleted inclusion/term lines. `highlight` renders one in the alert colour. */
+function bullets(items) {
+  return items
+    .map((item) => {
+      const text = typeof item === 'string' ? item : item.text;
+      const colour = typeof item === 'object' && item.highlight ? ALERT : GREY;
+      return `
+  <tr>
+    <td valign="top" style="padding:3px 8px 3px 0;font:400 11px/1.7 Arial,Helvetica,sans-serif;color:${colour};width:12px;">&bull;</td>
+    <td valign="top" style="padding:3px 0;font:400 11px/1.7 Arial,Helvetica,sans-serif;color:${colour};">${esc(text)}</td>
+  </tr>`;
+    })
+    .join('');
+}
+
+/** Lettered terms: a) b) c) — the form the client's rate sheets use. */
+const LETTERS = 'abcdefghijkl';
+function lettered(items) {
+  return items
+    .map(
+      (t, i) => `
+  <tr>
+    <td valign="top" style="padding:4px 8px 4px 0;font:400 11px/1.7 Arial,Helvetica,sans-serif;color:${GREY};width:16px;">${LETTERS[i] || i + 1})</td>
+    <td valign="top" style="padding:4px 0;font:400 11px/1.7 Arial,Helvetica,sans-serif;color:${GREY};">${esc(t)}</td>
+  </tr>`,
+    )
+    .join('');
 }
 
 /** A row in the fare table: description, rate, amount. */
@@ -305,7 +626,26 @@ function brandMark() {
  */
 function buildInvoiceHtml({ invoice, booking, customer, seller }) {
   const isTax = invoice?.type === 'TAX';
-  const title = isTax ? 'ORIGINAL TAX INVOICE' : 'BILL OF SUPPLY';
+  /*
+   * "RECEIPT" on the non-tax document — the word the rider is looking for
+   * when they open the mail, and nothing else on the banner.
+   *
+   * The GST status is still carried by the document itself: no GSTIN, no
+   * CGST/SGST/IGST rows, and no "Tax Invoice" heading. The plain-text part
+   * matches this word for word, so the two halves of the mail cannot call
+   * the same document different things.
+   */
+  const title = isTax ? 'ORIGINAL TAX INVOICE' : 'RECEIPT';
+
+  /*
+   * WHAT HAS ACTUALLY BEEN PAID.
+   *
+   * The invoice used to print a Final Amount and stop, which is why a rider
+   * who had already paid in full through Razorpay was handed a document that
+   * read as an unpaid bill. Derived once, from the booking's counter and its
+   * payment rows — see paymentState.js for why both are consulted.
+   */
+  const pay = paymentState(booking || {});
 
   const companyName = invoice?.sellerLegalName || seller?.legalName || 'AbhiCabs 24x7';
   const companyAddress = invoice?.sellerAddress || seller?.address || 'Bengaluru, Karnataka, India';
@@ -333,12 +673,62 @@ function buildInvoiceHtml({ invoice, booking, customer, seller }) {
   const roundOff = finalAmount - exactTotal;
   const showRoundOff = Math.abs(roundOff) >= 0.005;
 
+  /*
+   * The payment block settles against the INVOICE's total, not the booking's
+   * fare. They are normally the same number, but the invoice is the figure
+   * that was filed — if a rounding adjustment or a late fare correction moved
+   * one of them, the balance has to be computed from the one on this page, or
+   * the document contradicts its own arithmetic.
+   */
+  const paidAmount = Math.round(Math.max(pay.paid, 0) * 100) / 100;
+  const balanceAmount = Math.round(Math.max(finalAmount - paidAmount, 0) * 100) / 100;
+  const settlement = {
+    ...pay,
+    total: finalAmount,
+    paid: paidAmount,
+    due: balanceAmount,
+    settled: finalAmount > 0.009 && balanceAmount <= 0.009,
+    partlyPaid: paidAmount > 0.009 && balanceAmount > 0.009,
+    unpaid: paidAmount <= 0.009,
+    status:
+      finalAmount <= 0.009
+        ? 'NO_FARE'
+        : balanceAmount <= 0.009
+          ? 'PAID'
+          : paidAmount > 0.009
+            ? 'PART_PAID'
+            : pay.payLater
+              ? 'PAY_LATER'
+              : 'UNPAID',
+  };
+
   /* A split rate reads per-half (2.5% + 2.5%); IGST carries the whole rate. */
   const ratePct = Number(invoice?.gstRatePct ?? 0);
   const halfRate = ratePct ? (ratePct / 2).toFixed(2).replace(/\.00$/, '') : null;
   const fullRate = ratePct ? ratePct.toFixed(2).replace(/\.00$/, '') : null;
 
   const tripLabel = TRIP_TYPE[booking?.tripType] || booking?.tripType || null;
+
+  /* The client's rate-sheet rows, all derived from the frozen fareBasis. */
+  const tripLine = tripDetailLine(booking || {});
+  const carLine = carTypeLine(booking || {});
+  const reportAt = reportingTime(booking?.pickupAt);
+  const kmLimit = kmLimitLine(booking || {});
+  const inclusions = inclusionList(booking || {});
+  const terms = paymentTermsList(booking || {}, settlement, ratePct);
+
+  /*
+   * "Cash" / "Rs 1,386 paid in advance" — how the money was arranged, which
+   * is a different question from how much is outstanding. A driver reads
+   * this row to know whether to expect anything at all.
+   */
+  const paymentTypeLine = settlement.settled
+    ? `Prepaid — Rs ${money(settlement.paid)} paid in advance`
+    : settlement.paid > 0.009
+      ? `Rs ${money(settlement.paid)} paid in advance`
+      : booking?.paymentMode === 'ZERO'
+        ? 'Cash'
+        : 'Online (payment pending)';
 
   const description = [
     tripLabel ? `${tripLabel} cab service` : 'Cab service',
@@ -403,6 +793,7 @@ function buildInvoiceHtml({ invoice, booking, customer, seller }) {
               ${tripLabel ? kv('Package:', esc(tripLabel)) : ''}
               ${kv('Service Category:', 'Cab Service')}
               ${kv('Booking ID:', or(booking?.bookingNumber))}
+              ${kv('Payment Status:', esc(statusLabel(settlement)))}
               ${invoice?.billToGstin ? kv('Customer GSTIN:', esc(invoice.billToGstin)) : ''}
             </table>
           </td>
@@ -416,21 +807,27 @@ function buildInvoiceHtml({ invoice, booking, customer, seller }) {
         </tr>
         <tr>
           <td style="padding:0 18px 16px;border-bottom:1px solid ${LINE};">
-            <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
-              <tr>
-                <td width="50%" valign="top" style="padding-right:12px;">
-                  <table role="presentation" cellpadding="0" cellspacing="0" width="100%">
-                    ${kv('Pick-Up:', or(booking?.pickupAddress))}
-                    ${kv('Start Date:', dmyTime(booking?.pickupAt))}
-                  </table>
-                </td>
-                <td width="50%" valign="top">
-                  <table role="presentation" cellpadding="0" cellspacing="0" width="100%">
-                    ${kv('Drop:', or(booking?.dropAddress))}
-                    ${booking?.distanceKm ? kv('Distance:', `${Math.round(booking.distanceKm)} km`) : ''}
-                  </table>
-                </td>
-              </tr>
+            <table role="presentation" cellpadding="0" cellspacing="0" width="100%">
+              ${tripLine ? kv('Trip Detail:', esc(tripLine)) : ''}
+              ${carLine ? kv('Car Type:', esc(carLine)) : ''}
+              ${
+                reportAt
+                  ? kvAlert('Reporting time:', `${esc(reportAt)} (Driver should report by this time)`)
+                  : ''
+              }
+              ${kv('Pick-Up:', or(booking?.pickupAddress))}
+              ${kv('Pick-Up Date:', dmyTime(booking?.pickupAt))}
+              ${booking?.dropAddress ? kv('Drop:', esc(booking.dropAddress)) : ''}
+              ${
+                booking?.tripType === 'ROUND_TRIP'
+                  ? booking?.returnAt
+                    ? kv('Return Date:', esc(dayOnly(booking.returnAt)))
+                    : ''
+                  : booking?.dropAt
+                    ? kv('Drop Date:', esc(dayOnly(booking.dropAt)))
+                    : ''
+              }
+              ${kmLimit ? kv('Km Limit:', esc(kmLimit)) : ''}
             </table>
           </td>
         </tr>
@@ -476,6 +873,118 @@ function buildInvoiceHtml({ invoice, booking, customer, seller }) {
           </td>
         </tr>
       </table>
+
+      <!-- Payment -->
+      <!--
+        THE BLOCK THAT WAS MISSING.
+
+        Without it the receipt printed a Final Amount and nothing else, so a
+        booking paid in full through Razorpay produced a document that read
+        exactly like an unpaid bill — which is the complaint that brought this
+        file here. Three rows, always: what the trip cost, what has been
+        received, and what is left. A zero balance is PRINTED rather than
+        hidden, because "Balance Due ₹0.00" is the line a rider goes looking
+        for; an absent row is not reassurance.
+      -->
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-top:1px solid ${LINE};">
+        <tr>
+          <td style="padding:14px 18px 6px;font:700 13px/1.6 Arial,Helvetica,sans-serif;color:${INK};">Payment Details:</td>
+        </tr>
+      </table>
+
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-top:1px solid ${LINE};">
+        ${fareRow('Invoice Amount', '', `&#8377; ${money(finalAmount)}`)}
+        ${fareRow(
+          `Amount Paid${
+            settlement.paid > 0.009 &&
+            (settlement.method || settlement.paidOn || settlement.reference)
+              ? `<div style="font-size:10px;color:${GREY};padding-top:3px;">${esc(
+                  [
+                    settlement.method ? `Paid by ${settlement.method}` : 'Paid online',
+                    settlement.paidOn ? `on ${settlement.paidOn}` : null,
+                    settlement.reference ? `· Ref ${settlement.reference}` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' '),
+                )}</div>`
+              : ''
+          }`,
+          '',
+          `- &#8377; ${money(settlement.paid)}`,
+        )}
+        ${fareRow(
+          settlement.settled ? 'Balance Due' : 'Balance Payable',
+          '',
+          `&#8377; ${money(settlement.due)}`,
+          { bold: true, topRule: true },
+        )}
+      </table>
+
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-top:1px solid ${LINE};">
+        <tr>
+          <td style="padding:12px 18px 4px;">
+            <table role="presentation" cellpadding="0" cellspacing="0" width="100%">
+              ${kv('Payment Type:', esc(paymentTypeLine))}
+              ${kv(
+                'Amount to collect:',
+                settlement.due > 0.009
+                  ? `Rs ${money(settlement.due)} <span style="color:${GREY};">(to be collected by the driver at the end of the trip)</span>`
+                  : `Rs 0.00 <span style="color:${GREY};">(nothing to be collected — this booking is paid in full)</span>`,
+              )}
+            </table>
+          </td>
+        </tr>
+        <tr>
+          <td style="padding:4px 18px 12px;font:400 12px/1.6 Arial,Helvetica,sans-serif;color:${INK};">
+            <b>Payment:</b> ${esc(paymentSentence(settlement, (n) => `₹${money(n)}`, 'RECEIPT'))}
+          </td>
+        </tr>
+      </table>
+
+      <!-- Inclusion -->
+      ${
+        inclusions.length
+          ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-top:1px solid ${LINE};">
+        <tr>
+          <td style="padding:14px 18px 6px;font:700 13px/1.6 Arial,Helvetica,sans-serif;color:${INK};">Inclusion:</td>
+        </tr>
+        <tr>
+          <td style="padding:0 18px 14px;">
+            <table role="presentation" cellpadding="0" cellspacing="0" width="100%">
+              ${bullets(inclusions)}
+            </table>
+          </td>
+        </tr>
+      </table>`
+          : ''
+      }
+
+      <!-- Payment Terms -->
+      ${
+        terms.length
+          ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-top:1px solid ${LINE};">
+        <tr>
+          <td style="padding:14px 18px 6px;font:700 13px/1.6 Arial,Helvetica,sans-serif;color:${INK};">Payment Terms:</td>
+        </tr>
+        <tr>
+          <td style="padding:0 18px 6px;font:400 11.5px/1.7 Arial,Helvetica,sans-serif;color:${INK};">
+            ${
+              settlement.due > 0.009
+                ? `Collect Rs. ${money(settlement.due)}. The following are payable over and above that amount:`
+                : 'This booking is paid in full. The following are payable over and above the amount already paid:'
+            }
+          </td>
+        </tr>
+        <tr>
+          <td style="padding:0 18px 14px;">
+            <table role="presentation" cellpadding="0" cellspacing="0" width="100%">
+              ${lettered(terms)}
+            </table>
+          </td>
+        </tr>
+      </table>`
+          : ''
+      }
 
       <!-- Terms -->
       <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-top:1px solid ${LINE};">
@@ -529,20 +1038,57 @@ function buildInvoiceHtml({ invoice, booking, customer, seller }) {
  * badly with spam filters, and some clients show the text part instead.
  */
 function buildInvoiceText({ invoice, booking }) {
-  const total = money(invoice?.totalAmount ?? booking?.finalFare ?? 0);
+  const finalAmount = Number(invoice?.totalAmount ?? booking?.finalFare ?? 0);
+  const total = money(finalAmount);
+
+  /*
+   * The text part carries the same three figures as the HTML. It is not a
+   * courtesy copy: some clients render it instead of the markup, and a rider
+   * reading this one must not be told something different about their money.
+   */
+  const pay = paymentState(booking || {});
+  const paid = Math.round(Math.max(pay.paid, 0) * 100) / 100;
+  const due = Math.round(Math.max(finalAmount - paid, 0) * 100) / 100;
+
   return [
-    `AbhiCabs — ${invoice?.type === 'TAX' ? 'Original Tax Invoice' : 'Bill of Supply'}`,
+    `AbhiCabs — ${invoice?.type === 'TAX' ? 'Original Tax Invoice' : 'Receipt'}`,
     '',
     `Invoice No   ${invoice?.invoiceNumber ?? '—'}`,
     `Booking ID   ${booking?.bookingNumber ?? '—'}`,
     `Invoice Date ${dmyShort(invoice?.issuedAt || invoice?.createdAt)}`,
     '',
-    `Trip         ${TRIP_TYPE[booking?.tripType] || booking?.tripType || '—'}`,
+    `Trip Detail  ${tripDetailLine(booking || {}) || TRIP_TYPE[booking?.tripType] || '—'}`,
+    `Car Type     ${carTypeLine(booking || {}) || '—'}`,
+    `Reporting    ${reportingTime(booking?.pickupAt) || '—'} (driver should report by this time)`,
     `Pick up      ${booking?.pickupAddress ?? '—'}`,
     `Drop         ${booking?.dropAddress ?? '—'}`,
+    ...(booking?.tripType === 'ROUND_TRIP'
+      ? booking?.returnAt
+        ? [`Return Date  ${dayOnly(booking.returnAt)}`]
+        : []
+      : booking?.dropAt
+        ? [`Drop Date    ${dayOnly(booking.dropAt)}`]
+        : []),
+    `Km Limit     ${kmLimitLine(booking || {}) || '—'}`,
     '',
     `Final Amount Rs. ${total}`,
-    `In words     ${amountInWords(invoice?.totalAmount ?? booking?.finalFare ?? 0)}`,
+    `Amount Paid  Rs. ${money(paid)}`,
+    `Balance Due  Rs. ${money(due)}`,
+    `In words     ${amountInWords(finalAmount)}`,
+    '',
+    due <= 0.009 && finalAmount > 0.009
+      ? 'Paid in full. No balance is outstanding on this booking.'
+      : `Amount to collect: Rs. ${money(due)} (to be collected by the driver).`,
+    '',
+    'INCLUSION',
+    ...inclusionList(booking || {}).map((i) => `  - ${typeof i === 'string' ? i : i.text}`),
+    '',
+    'PAYMENT TERMS',
+    ...paymentTermsList(
+      booking || {},
+      { due, paid, settled: due <= 0.009 && finalAmount > 0.009 },
+      Number(invoice?.gstRatePct ?? 0),
+    ).map((t, i) => `  ${LETTERS[i] || i + 1}) ${t}`),
     '',
     'This is a computer generated receipt and does not require any signature or stamp.',
   ].join('\n');

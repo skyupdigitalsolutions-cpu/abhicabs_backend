@@ -771,6 +771,13 @@ async function create(input, actor, meta = {}, opts = {}) {
       total,
       tripType: booking.tripType,
       pickupAt: booking.pickupAt,
+      /*
+       * Lets the receipt-email producer decide whether to wait for a capture.
+       * A ZERO booking has nothing to wait for and mails immediately; a
+       * prepaid one is delayed so it is not composed before the rider has
+       * finished paying. See queues/producers.js.
+       */
+      paymentMode: booking.paymentMode,
     });
 
   /**
