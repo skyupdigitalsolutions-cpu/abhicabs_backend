@@ -280,9 +280,29 @@ async function sendTemplate({ kind, phone, vars } = {}) {
   /*
    * Flow API body shape: the template id, then a recipients array where each
    * entry carries the destination and that recipient's variables.
+   *
+   * THE HEADER THE MESSAGE GOES OUT ON.
+   *
+   * `sender` is a documented parameter of the flow API, and it was not being
+   * sent at all: MSG91_SENDER_ID was read into config and then used nowhere,
+   * on the assumption that the header is always bound to the template inside
+   * MSG91 and settled there. That holds only for a template that HAS a default
+   * header attached. One that does not goes out on whatever the account falls
+   * back to — and a header that is not the one the DLT template was approved
+   * against is dropped by the operator AFTER MSG91 has answered
+   * {"type":"success"}, which is indistinguishable from every other silent
+   * drop.
+   *
+   * Sent only when MSG91_SENDER_ID is set, so a deployment that relies on the
+   * template's own header behaves exactly as before.
+   *
+   * The value is the registered sender id itself — "AHICBS" — not the decorated
+   * form a handset displays ("AD-AHICBS-S", where AD is the operator prefix and
+   * -S marks the service category). MSG91 -> SMS -> Sender IDs lists it.
    */
   const payload = {
     template_id: TEMPLATES[kind].id(),
+    ...(env.msg91.senderId ? { sender: env.msg91.senderId } : {}),
     recipients: [
       {
         mobiles: `${env.msg91.countryCode}${mobile}`,
@@ -353,7 +373,9 @@ async function sendTemplate({ kind, phone, vars } = {}) {
    */
   console.log(
     `[sms] MSG91 accepted ${kind} SMS to ${maskPhone(mobile)} ` +
-      `(request_id ${requestId || 'none returned'}; vars ${names.join(', ') || 'none'}` +
+      `(request_id ${requestId || 'none returned'}; ` +
+      `sender ${env.msg91.senderId || 'template default'}; ` +
+      `vars ${names.join(', ') || 'none'}` +
       `${env.msg91.varAliases && names.length ? ' +case variants' : ''})`,
   );
 
