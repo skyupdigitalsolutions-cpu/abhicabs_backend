@@ -25,17 +25,51 @@ const { prisma } = prismaConfig;
 const ADMIN = { email: 'admin@example.com', password: 'Admin@12345' };
 const TEST_EMAIL = `test_${Date.now()}@example.com`;
 
+/**
+ * A fresh, valid Indian mobile for every signup.
+ *
+ * Registration is PASSWORDLESS now — the mobile is the credential, riders sign
+ * in by OTP — and users.phone carries a unique index, so a hard-coded number
+ * would pass on the first run and answer PHONE_TAKEN on every run after that
+ * against the same database.
+ */
+const newMobile = () =>
+  `9${String(Date.now()).slice(-7)}${Math.floor(Math.random() * 90) + 10}`;
+
 let adminToken;
 let userToken;
 let createdUserId;
+
+/** Every user this run created, so cleanup deletes exactly those and no more. */
+const createdUserIds = [];
 
 beforeAll(async () => {
   const res = await request(app).post('/api/v1/auth/login').send(ADMIN);
   adminToken = res.body?.data?.accessToken;
 });
 
+/*
+ * CLEAN UP ONLY WHAT THIS RUN CREATED.
+ *
+ * This was deleteMany({ email: { contains: 'test_' } }), which on a database
+ * with real data in it matches accounts that are not ours — and a customer who
+ * has bookings cannot be deleted at all, because bookings_customer_id_fkey is
+ * RESTRICT. The delete threw, afterAll threw with it, and the whole file was
+ * reported as a failed suite even when every test in it had passed.
+ *
+ * By id, customer row first: nothing outside this run is touched, and a row
+ * that somehow cannot be removed is logged rather than thrown. Leftover test
+ * rows are untidy; a red suite that is actually green is misleading.
+ */
 afterAll(async () => {
-  await prisma.user.deleteMany({ where: { email: { contains: 'test_' } } });
+  for (const id of createdUserIds) {
+    try {
+      await prisma.customer.deleteMany({ where: { userId: id } });
+      await prisma.user.delete({ where: { id } });
+    } catch (err) {
+      console.warn(`[test cleanup] could not delete user ${id}: ${err.message}`);
+    }
+  }
   await prisma.$disconnect();
 });
 
@@ -54,7 +88,7 @@ describe('register', () => {
     const res = await request(app).post('/api/v1/auth/register').send({
       name: 'Test User',
       email: TEST_EMAIL,
-      password: 'Test@12345',
+      phone: newMobile(),
     });
 
     expect(res.status).toBe(201);
@@ -63,23 +97,48 @@ describe('register', () => {
     expect(res.body.data.user.password).toBeUndefined();
 
     userToken = res.body.data.accessToken;
+    createdUserIds.push(res.body.data.user.id);
   });
 
   it('rejects a duplicate email with 409', async () => {
+    /*
+     * A DIFFERENT mobile on purpose. The phone clash is checked before the
+     * row is inserted, so reusing the first number would answer PHONE_TAKEN
+     * and this test would pass without ever exercising the email rule.
+     */
     const res = await request(app).post('/api/v1/auth/register').send({
       name: 'Test User',
       email: TEST_EMAIL,
-      password: 'Test@12345',
+      phone: newMobile(),
     });
     expect(res.status).toBe(409);
-    expect(res.body.error.code).toBe('DUPLICATE');
+    expect(res.body.error.code).toBe('EMAIL_TAKEN');
   });
 
-  it('rejects a weak password with field-level detail', async () => {
+  it('rejects a second signup on the same mobile', async () => {
+    const phone = newMobile();
+    const first = await request(app).post('/api/v1/auth/register').send({
+      name: 'First',
+      email: `test_phone_a_${Date.now()}@example.com`,
+      phone,
+    });
+    expect(first.status).toBe(201);
+    createdUserIds.push(first.body.data.user.id);
+
+    const second = await request(app).post('/api/v1/auth/register').send({
+      name: 'Second',
+      email: `test_phone_b_${Date.now()}@example.com`,
+      phone,
+    });
+    expect(second.status).toBe(409);
+    expect(second.body.error.code).toBe('PHONE_TAKEN');
+  });
+
+  it('rejects an invalid mobile with field-level detail', async () => {
     const res = await request(app).post('/api/v1/auth/register').send({
-      name: 'Weak',
-      email: `weak_${Date.now()}@example.com`,
-      password: 'weak',
+      name: 'Bad Number',
+      email: `test_badphone_${Date.now()}@example.com`,
+      phone: '12345',
     });
     expect(res.status).toBe(400);
     expect(res.body.error.code).toBe('VALIDATION_ERROR');
@@ -87,13 +146,18 @@ describe('register', () => {
   });
 
   it('IGNORES a role field — nobody can self-register as admin', async () => {
-    const email = `esc_${Date.now()}@example.com`;
     const res = await request(app)
       .post('/api/v1/auth/register')
-      .send({ name: 'Escalate', email, password: 'Test@12345', role: 'ADMIN' });
+      .send({
+        name: 'Escalate',
+        email: `test_esc_${Date.now()}@example.com`,
+        phone: newMobile(),
+        role: 'ADMIN',
+      });
 
     expect(res.status).toBe(201);
     expect(res.body.data.user.role).toBe('USER');
+    createdUserIds.push(res.body.data.user.id);
   });
 });
 
@@ -147,7 +211,9 @@ describe('role enforcement', () => {
       .set('Authorization', `Bearer ${userToken}`);
 
     expect(res.status).toBe(403);
-    expect(res.body.error.code).toBe('FORBIDDEN');
+    // requirePermission answers PERMISSION_DENIED (src/middlewares/auth.js);
+    // 'FORBIDDEN' was never a code this API emits.
+    expect(res.body.error.code).toBe('PERMISSION_DENIED');
   });
 
   it('allows an ADMIN to list users', async () => {

@@ -19,6 +19,7 @@
 
 import { describe, it, expect, beforeEach, afterAll } from 'vitest';
 import { createRequire } from 'module';
+import { fileURLToPath } from 'url';
 import path from 'path';
 
 /* ---------- environment, BEFORE any project module is loaded ---------- */
@@ -41,7 +42,17 @@ Object.assign(process.env, {
 });
 
 const require = createRequire(import.meta.url);
-const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+
+/*
+ * fileURLToPath, NOT new URL(...).pathname.
+ *
+ * A file: URL's pathname keeps the leading slash the URL spec requires, so on
+ * Windows "file:///D:/TaxiRental/tests/x.js" gives "/D:/TaxiRental/tests/x.js".
+ * path.resolve then reads that as absolute-from-the-current-drive and prefixes
+ * the drive again — "D:\D:\TaxiRental" — and every require.resolve below fails
+ * before a single test runs. fileURLToPath converts properly on both platforms.
+ */
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const resolve = (p) => require.resolve(path.join(root, p));
 
 /* ---------- MSG91 stub: records requests, never leaves the machine ---------- */
@@ -225,12 +236,41 @@ describe('end to end through notification.job -> MSG91 (stubbed)', () => {
     expect(url).toBe('https://control.msg91.com/api/v5/flow');
     expect(headers.authkey).toBe('test-auth-key');
     expect(body.template_id).toBe('6b0e68bb7b3317849b0d579e');
-    expect(body.recipients).toEqual([{
+    expect(body.recipients).toHaveLength(1);
+    expect(body.recipients[0]).toMatchObject({
       mobiles: '919876511122',
       var1: 'ABH-2026-001245 Rahul Sharma',
       var2: 'To Kalaburagi, 22 Nov 7 PM',
       var3: 'Swift Dzire CNG',
-    }]);
+    });
+  });
+
+  /*
+   * THE BLANK-SMS FIX.
+   *
+   * MSG91 matches variable names case-sensitively and discards a name the
+   * template does not declare without reporting it, so a template built with
+   * ##VAR1## receives nothing when sent var1 and delivers blank fields. Every
+   * spelling goes out together; only the one the template declares substitutes.
+   */
+  it('sends each variable under its other spellings, and never shadows mobiles', async () => {
+    await notificationJob.handle(job({ type: 'BOOKING_CANCELLED', bookingId: 'b1' }));
+    const r = sent[0].body.recipients[0];
+    expect(r.mobiles).toBe('919876511122');
+    for (const n of [1, 2, 3]) {
+      expect(r[`VAR${n}`]).toBe(r[`var${n}`]);
+      expect(r[`Var${n}`]).toBe(r[`var${n}`]);
+    }
+    // An alias of one variable must never land on another variable's name.
+    expect(r.VAR2).not.toBe(r.var1);
+  });
+
+  it('refuses to send when every variable came out empty', async () => {
+    const sms = require(path.join(root, 'src/services/sms.service.js'));
+    await expect(
+      sms.sendTemplate({ kind: 'BOOKING_CANCELLED', phone: '9876543210', vars: { var1: '', var2: '  ', var3: null } }),
+    ).rejects.toThrow(/every variable .* was empty/);
+    expect(sent).toHaveLength(0);
   });
 
   it('admin alert: every configured admin number, never the customer, no push', async () => {

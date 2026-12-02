@@ -21,12 +21,26 @@ function required(key, { min } = {}) {
 }
 
 /**
+ * Which *_VARS env vars were NOT set and had to be guessed as var1..varN.
+ *
+ * THE GUESS IS THE SINGLE MOST COMMON CAUSE OF A BLANK SMS, so it is recorded
+ * rather than made silently. MSG91 substitutes template variables BY NAME and
+ * ignores any key it does not recognise — without an error — so a template
+ * whose variables are called VAR1/Var1/name/anything-else receives the request,
+ * answers {"type":"success"}, and delivers the fixed text with every field
+ * empty. See the boot warning at the bottom of this file.
+ */
+const assumedVarKeys = [];
+
+/**
  * An MSG91 template's variable names from a comma-separated env var, or
  * var1..varN — what MSG91 generates when a DLT template is imported.
  */
 function varNames(key, count) {
   const fromEnv = (process.env[key] || '').split(',').map((s) => s.trim()).filter(Boolean);
-  return fromEnv.length ? fromEnv : Array.from({ length: count }, (_, i) => `var${i + 1}`);
+  if (fromEnv.length) return fromEnv;
+  assumedVarKeys.push(key);
+  return Array.from({ length: count }, (_, i) => `var${i + 1}`);
 }
 
 const env = {
@@ -464,21 +478,24 @@ const env = {
     /**
      * How many characters one template variable may carry.
      *
-     * DLT's own guidance is 30, and several operators enforce it by rejecting
-     * the message outright — but 30 characters cannot hold a real Bengaluru
-     * address, so the default here is 60 and the limit is tunable without a
-     * deploy. If confirmations start failing or arriving truncated by the
-     * operator rather than by us, set MSG91_SMS_VAR_MAX=30 and the copy falls
-     * back to the short form.
+     * 30, BECAUSE THAT IS WHAT DLT ENFORCES. MSG91's own debugging note for
+     * "SMS not matched with DLT template" lists two causes, and the second is
+     * "you are passing more than 30 characters in a single variable" — the
+     * message is then refused or dropped downstream, after MSG91 has already
+     * answered {"type":"success"} to us.
+     *
+     * This defaulted to 60 on the argument that 30 cannot hold a Bengaluru
+     * address. True, but the answer to that is smsTemplateVars, which offers
+     * each value as a list of progressively shorter candidates and picks the
+     * first that fits — not a limit the operator does not honour. A deployment
+     * whose templates really were approved with wider variables can still set
+     * MSG91_SMS_VAR_MAX higher.
      *
      * Longer values also cost money: an SMS part is 160 GSM-7 characters, and
      * this template's fixed text already fills most of two parts.
      */
-    smsVarMax: Number(process.env.MSG91_SMS_VAR_MAX || 60),
-    bookingVars: (process.env.MSG91_BOOKING_VARS || 'var1,var2,var3,var4,var5,var6')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean),
+    smsVarMax: Number(process.env.MSG91_SMS_VAR_MAX || 30),
+    bookingVars: varNames('MSG91_BOOKING_VARS', 6),
     /*
      * THE FOUR NOTIFICATION TEMPLATES ADDED AFTER booking_confirmed.
      *
@@ -504,6 +521,27 @@ const env = {
     adminNewBookingVars: varNames('MSG91_ADMIN_NEW_BOOKING_VARS', 4),
     bookingUpdateVars: varNames('MSG91_BOOKING_UPDATE_VARS', 3),
     driverConfirmedVars: varNames('MSG91_DRIVER_CONFIRMED_VARS', 4),
+    /** The *_VARS keys above that were guessed rather than configured. */
+    assumedVarKeys,
+    /*
+     * ALSO SEND EACH VARIABLE UNDER ITS OTHER SPELLINGS.
+     *
+     * MSG91 matches variable names CASE-SENSITIVELY — its own documentation
+     * spells this out: a template containing ##var1## must be given var1, not
+     * VAR1 — while the API's reference examples are written in VAR1/VAR2 and
+     * the panel generates whichever case the person who created the template
+     * typed. A name that does not match fills nothing and is not reported.
+     *
+     * Unknown keys are ignored by MSG91, so sending var1, VAR1 and Var1
+     * together costs nothing and removes case as a possible cause: whichever
+     * one the template actually declares is the one that substitutes.
+     *
+     * This does NOT rescue a template whose variables carry custom names
+     * (##name##, ##booking##) or one imported with several identical ##var##
+     * placeholders. Those need the real names in the *_VARS env vars, or a
+     * fixed template — probe-sms-template.js finds out which.
+     */
+    varAliases: process.env.MSG91_VAR_ALIASES !== 'false',
     /*
      * Who receives ABHI_CABS_NEW_BOOKING_ALERT_ADMIN. Comma-separated 10-digit
      * mobiles. There was no admin mobile setting anywhere in the backend
@@ -756,6 +794,47 @@ if (!env.app.passwordResetUrl) {
     '[env] APP_WEB_URL is not set and CORS_ORIGINS is empty — password reset ' +
     'emails cannot be sent, because there is no page to link to. Set ' +
     'APP_WEB_URL to the frontend origin (e.g. https://admin.abhicabs.in).'
+  );
+}
+
+/* ---------------- SMS templates whose variable names are a guess ------------ */
+
+/*
+ * A LIVE TEMPLATE WITH GUESSED VARIABLE NAMES IS A BLANK SMS WAITING TO HAPPEN.
+ *
+ * MSG91 does not validate variable names. A request carrying names the
+ * template does not declare is accepted, answered {"type":"success"}, billed,
+ * and delivered with the fixed text intact and every variable slot empty —
+ * which is indistinguishable, from this side, from a message that worked.
+ *
+ * So the one moment where it CAN be said out loud is boot: the template id is
+ * set (the SMS is live) but its *_VARS is not (the names are var1..varN by
+ * assumption, not by observation). Printed once, on the worker and the API.
+ */
+const VARS_FOR_TEMPLATE = [
+  ['MSG91_BOOKING_VARS', 'MSG91_BOOKING_TEMPLATE_ID', env.msg91.bookingTemplateId],
+  ['MSG91_CANCELLATION_VARS', 'MSG91_CANCELLATION_TEMPLATE_ID', env.msg91.cancellationTemplateId],
+  ['MSG91_ADMIN_NEW_BOOKING_VARS', 'MSG91_ADMIN_NEW_BOOKING_TEMPLATE_ID', env.msg91.adminNewBookingTemplateId],
+  ['MSG91_BOOKING_UPDATE_VARS', 'MSG91_BOOKING_UPDATE_TEMPLATE_ID', env.msg91.bookingUpdateTemplateId],
+  ['MSG91_DRIVER_CONFIRMED_VARS', 'MSG91_DRIVER_CONFIRMED_TEMPLATE_ID', env.msg91.driverConfirmedTemplateId],
+];
+
+const guessing = VARS_FOR_TEMPLATE
+  .filter(([varsKey, , templateId]) => templateId && env.msg91.assumedVarKeys.includes(varsKey));
+
+if (guessing.length && env.msg91.authKey) {
+  console.warn(
+    '[env] These SMS templates are live but their variable names were not ' +
+    'configured, so var1..varN is being assumed:\n' +
+    guessing.map(([varsKey, idKey]) => `         ${idKey} is set, ${varsKey} is not`).join('\n') +
+    '\n       MSG91 substitutes by name and silently ignores a name the ' +
+    'template does not have,\n       so if those messages arrive with the ' +
+    'fixed text but blank fields, this is why.\n' +
+    `       ${env.msg91.varAliases
+      ? 'Case variants (var1/VAR1/Var1) are being sent as well, which covers a case mismatch.'
+      : 'MSG91_VAR_ALIASES=false, so not even case variants are being sent.'}\n` +
+    '       Read the real names off MSG91 -> SMS -> Templates, or run\n' +
+    '       node probe-sms-template.js <kind> <mobile>, then set the *_VARS above.'
   );
 }
 

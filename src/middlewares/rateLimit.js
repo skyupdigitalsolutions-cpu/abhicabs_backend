@@ -38,6 +38,42 @@
 const { rateLimit, MemoryStore } = require('express-rate-limit');
 const { RedisStore } = require('rate-limit-redis');
 const { cache: redis } = require('../config/redis');
+const env = require('../config/env');
+
+/* ------------------------------------------------------------------ *
+ * Turning the limits off where they only get in the way
+ * ------------------------------------------------------------------ */
+
+/*
+ * THE TEST SUITE IS NOT AN ATTACKER, BUT IT LOOKS EXACTLY LIKE ONE.
+ *
+ * authLimiter allows 10 requests per IP per 15 MINUTES, and the counters live
+ * in Redis — the same Redis a developer's .env points at. tests/api.test.js
+ * spends about ten auth requests registering and logging in, so the first run
+ * passes, and a second run inside the quarter hour gets 429 on everything that
+ * touches /auth: register, login, and refresh (which logs in first). The
+ * failures read as broken auth code and are nothing of the sort.
+ *
+ * Off in test, and off anywhere DISABLE_RATE_LIMIT=true is set deliberately —
+ * but NEVER in production, whatever NODE_ENV says, because a limiter that can
+ * be switched off by an environment variable is not a limiter. isProd is
+ * checked first for exactly that reason.
+ */
+const limitsOff =
+  !env.isProd &&
+  (env.nodeEnv === 'test' ||
+    // Vitest sets this in every worker, and sets NODE_ENV=test only when
+    // nothing else already set it — a .env with NODE_ENV=development in it
+    // would otherwise leave the limiters armed during the suite.
+    Boolean(process.env.VITEST) ||
+    process.env.DISABLE_RATE_LIMIT === 'true');
+
+if (limitsOff) {
+  console.warn(
+    `[ratelimit] DISABLED (NODE_ENV=${env.nodeEnv}) — every limiter is a no-op. ` +
+    'This must never be the case in production.'
+  );
+}
 
 /* ------------------------------------------------------------------ *
  * FailoverStore
@@ -149,6 +185,9 @@ function make({ name, windowMs, max, keyGenerator, msg }) {
     store: new FailoverStore(name),
     keyGenerator,
     message: message(msg),
+    // See limitsOff above. Returning true here skips the store entirely, so a
+    // test run neither reads nor writes the shared Redis counters.
+    skip: () => limitsOff,
   });
 }
 
