@@ -1628,10 +1628,31 @@ async function getQuote(input) {
     // first). Resolve it to THIS booking's class: find the stored row to learn
     // its duration label, then match the same label for the booked class. So
     // "4hr/40km" works whatever class the user chooses.
+    /*
+     * LOOKED UP BY ID ALONE, THEN RE-RESOLVED IN THE OPERATING CITY.
+     *
+     * A package id belongs to ONE city: the same "8 hrs / 80 km" product is a
+     * different row, with a different id, in every city that sells it. The id
+     * lookup used to be scoped to the operating city, so an id carried over
+     * from a previous city matched nothing and the rental was refused —
+     * reported to the rider as missing rate cards, which is not what was
+     * wrong and sends whoever is on support to the wrong screen.
+     *
+     * The id is only ever used to learn WHICH PRODUCT was chosen. Reading its
+     * label without the city filter, then fetching that label for this class
+     * in THIS city, is what the comment above always claimed to do, and it
+     * makes a city change degrade into the right package instead of an error.
+     *
+     * `requested` is used directly only when it already belongs to this city
+     * AND this class; otherwise the city-scoped lookup below is authoritative,
+     * so a foreign row can never price a booking.
+     */
     const requested = await prisma.rentalPackage.findFirst({
-      where: { id: Number(effectivePackageId), cityId: Number(city.id), isActive: true },
+      where: { id: Number(effectivePackageId), isActive: true },
     });
-    rentalPackage = requested && requested.vehicleClass === vehicleClass
+    const requestedIsLocal =
+      requested && Number(requested.cityId) === Number(city.id);
+    rentalPackage = requestedIsLocal && requested.vehicleClass === vehicleClass
       ? requested
       : requested
         ? await prisma.rentalPackage.findFirst({
@@ -2244,8 +2265,12 @@ async function quoteAllClasses(input) {
     // Resolve by LABEL, not by id. A package id belongs to one vehicle class,
     // but this endpoint prices every class — so find the chosen package's label
     // and fetch that same product for each class.
+    // By id ALONE — see the matching note in getQuote. The id identifies the
+    // product; the label fetch below is what scopes it to this city, so an id
+    // left over from another city resolves to the same product here instead of
+    // emptying the whole list.
     const chosen = await prisma.rentalPackage.findFirst({
-      where: { id: Number(effectivePackageId), cityId: Number(city.id), isActive: true },
+      where: { id: Number(effectivePackageId), isActive: true },
     });
     const pkgs = chosen
       ? await prisma.rentalPackage.findMany({
