@@ -219,20 +219,74 @@ function tripDetailLine(booking = {}) {
   return `${legs.join(' → ')}${suffix}`;
 }
 
+/* ------------------------------------------------------------------ *
+ * The car's name — ONE definition, shared by every document
+ * ------------------------------------------------------------------ */
+
+/**
+ * bookings.vehicle_class is FREE TEXT holding the fleet catalogue key
+ * ("swift-dzire-cng"), not an enum (see utils/vehicleClass.js). Printing it
+ * raw gives the rider "swift-dzire-cng"; title-casing the key gives
+ * "Swift Dzire Cng". Neither is the car's name.
+ *
+ * This lives HERE, alongside kv/fareRow/brandMark, for the reason stated at
+ * the top of bookingConfirmationTemplate: the confirmation, the receipt and
+ * the invoice are one document in three states, and a rider who sees three
+ * different names for the same car reads it as three different companies.
+ * Three private prettifiers had grown — one per template — and they disagreed.
+ *
+ * Resolution order: the fleet catalogue's own model name (the same string the
+ * website and the app show), then a tidy version of the key for anything the
+ * catalogue does not list (legacy "SEDAN" rows included).
+ */
+let FLEET_NAMES = null;
+function fleetNames() {
+  if (FLEET_NAMES) return FLEET_NAMES;
+  FLEET_NAMES = {};
+  try {
+    const data = require('../data/vehicleModels.json');
+    const classes = data.classes || data;
+    for (const [key, v] of Object.entries(classes || {})) {
+      // Each class lists its models ([{ name: "Maruti Swift Dzire CNG", … }]);
+      // the first one names the class.
+      const first = Array.isArray(v) ? v[0] : v;
+      if (first && typeof first === 'object' && first.name) {
+        FLEET_NAMES[String(key).toLowerCase()] = String(first.name);
+      }
+    }
+  } catch (_) {
+    /* catalogue unavailable — every caller falls back to the key below */
+  }
+  return FLEET_NAMES;
+}
+
+/** Words that are acronyms, not words, so title-casing them is wrong. */
+const UPPER_WORDS = new Set(['cng', 'suv', 'muv', 'ac', 'ev', 'xl']);
+
+/** "swift-dzire-cng" -> "Maruti Swift Dzire CNG"; "SEDAN" -> "Sedan". */
+function classLabel(v) {
+  if (!v) return null;
+  const key = String(v).trim();
+  const named = fleetNames()[key.toLowerCase()];
+  if (named) return named;
+  return key
+    .split(/[_\s-]+/)
+    .filter(Boolean)
+    .map((w) =>
+      UPPER_WORDS.has(w.toLowerCase())
+        ? w.toUpperCase()
+        : w.charAt(0).toUpperCase() + w.slice(1).toLowerCase(),
+    )
+    .join(' ');
+}
+
 /** "Dzire or similar (AC)". Ops can override per booking via meta.carTypeLabel. */
 function carTypeLine(booking = {}) {
   const override = booking.meta?.carTypeLabel;
   if (override) return String(override);
 
-  const cls = booking.vehicleClass;
-  if (!cls) return null;
-
-  const pretty = String(cls)
-    .replace(/[_-]+/g, ' ')
-    .trim()
-    .split(' ')
-    .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
-    .join(' ');
+  const pretty = classLabel(booking.vehicleClass);
+  if (!pretty) return null;
 
   return `${pretty} or similar (AC)`;
 }
@@ -601,7 +655,11 @@ const TERMS = [
  * HTML attribute as well as in CSS for the same reason the image width is.
  */
 function brandMark(support = {}) {
-  const url = env.billing?.logoUrl;
+  // support.logoSrc: the logo embedded in the document itself (a data: URI) —
+  // used for DOWNLOADED documents, which must show the logo even offline and
+  // without LOGO_URL/PUBLIC_API_URL set. Emails keep using the hosted URL
+  // (Gmail strips data: images).
+  const url = support.logoSrc || env.billing?.logoUrl;
   const phone = support.phone || env.company?.phone || null;
   const phoneAlt = support.phoneAlt || env.company?.phoneAlt || null;
   const email = support.email || support.supportEmail || env.company?.supportEmail || null;
@@ -944,6 +1002,7 @@ function buildInvoiceHtml({ invoice, booking, customer, seller }) {
 <table role="presentation" width="760" align="center" cellpadding="0" cellspacing="0" style="width:760px;max-width:100%;margin:0 auto;">
 
   ${brandMark({
+    logoSrc: seller?.logoSrc || null,
     phone: companyPhone,
     phoneAlt: seller?.phoneAlt || null,
     email: seller?.supportEmail || null,
@@ -985,7 +1044,7 @@ function buildInvoiceHtml({ invoice, booking, customer, seller }) {
               ${kv('Phone:', or(customer?.phone))}
               ${kv('Email ID:', or(customer?.email))}
               ${invoice?.billToAddress ? kv('Address:', esc(invoice.billToAddress).replace(/,\s*/g, ',<br>')) : ''}
-              ${kv('Cab Type:', or(booking?.vehicleClass))}
+              ${kv('Cab Type:', or(classLabel(booking?.vehicleClass)))}
               ${tripLabel ? kv('Package:', esc(tripLabel)) : ''}
               ${kv('Service Category:', 'Cab Service')}
               ${kv('Booking ID:', or(booking?.bookingNumber))}
@@ -1313,6 +1372,9 @@ module.exports = {
   brandMark,
   kv,
   fareRow,
+  // The car's name. Shared so the confirmation, the receipt and the invoice
+  // cannot print three different names for one booking's vehicle.
+  classLabel,
   LINE,
   INK,
   GREY,

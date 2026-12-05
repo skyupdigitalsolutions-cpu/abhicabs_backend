@@ -54,6 +54,7 @@ const {
   fareRow,
   amountInWords,
   brandMark,
+  classLabel,
   LINE: BOX_LINE,
 } = require('./invoiceTemplate');
 
@@ -155,13 +156,27 @@ function istDate(value) {
   });
 }
 
-/** "SEDAN" -> "Sedan". Vehicle classes are stored upper-snake. */
-function classLabel(v) {
-  if (!v) return null;
-  return String(v)
-    .split('_')
-    .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
-    .join(' ');
+/*
+ * classLabel ("swift-dzire-cng" -> "Maruti Swift Dzire CNG") is imported from
+ * invoiceTemplate above, not defined here. It briefly lived in this file,
+ * which meant the confirmation named the car from the fleet catalogue while
+ * the invoice and the receipt each title-cased the raw key their own way —
+ * three names for one booking's vehicle. One definition, three documents.
+ */
+
+/**
+ * fare.service writes the rate inside the label: "Distance (148.08 km x 19.00/km)".
+ * Split it so the quantity stays in Particulars and the rate goes in the Rate
+ * column: { label: "Distance (148.08 km)", rate: "₹19.00/km" }.
+ */
+function splitRate(label) {
+  const m = String(label || '').match(/^(.*?)\s*\(\s*([^()]*?)\s*[x×]\s*₹?\s*([\d,]+(?:\.\d+)?)\s*(?:\/\s*([a-z]+))?\s*\)\s*$/i);
+  if (!m) return { label, rate: '' };
+  const [, name, qty, amount, unit] = m;
+  return {
+    label: qty ? `${name} (${qty})` : name,
+    rate: `₹${amount}${unit ? `/${unit}` : ''}`,
+  };
 }
 
 /* ------------------------------------------------------------------ *
@@ -222,7 +237,7 @@ function model({ booking = {}, name, seller }) {
     ['Car Type', classLabel(booking.vehicleClass)],
     booking.guestName ? ['Traveller', booking.guestName] : null,
     booking.guestPhone ? ['Traveller Phone', booking.guestPhone] : null,
-    booking.specialRequests ? ['Special Requests', booking.specialRequests] : null,
+    booking.specialRequests ? ['Special Instructions', booking.specialRequests] : null,
   ].filter((r) => r && r[1]);
 
   /* ---- billing rows ---- */
@@ -453,17 +468,18 @@ function buildBookingConfirmationHtml({ booking, name, seller, brand = 'AbhiCabs
 
   /* The quote breakdown, as fare table rows. Notes ride under their label. */
   const fareLines = m.lines
-    .map((l) =>
-      fareRow(
-        `${esc(l.label)}${
+    .map((l) => {
+      const { label, rate } = splitRate(l.label);
+      return fareRow(
+        `${esc(label)}${
           l.note
             ? `<div style="font-size:10px;color:${MUTED};padding-top:3px;">${esc(l.note)}</div>`
             : ''
         }`,
-        '',
+        esc(rate),
         esc(l.amount),
-      ),
-    )
+      );
+    })
     .join('');
 
   const discountLine =
@@ -538,11 +554,23 @@ function buildBookingConfirmationHtml({ booking, name, seller, brand = 'AbhiCabs
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Booking ${esc(m.bookingNumber)} — ${esc(brand)}</title>
+<style>
+  /* Printing / Save as PDF: rows never split across pages, and the 760px box
+     fits the printable width. No @page rule — the rider app and the website
+     set their own margins when they print (see invoiceTemplate's notes). */
+  @media print {
+    body { padding: 0 !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    table[width="760"] { width: 100% !important; }
+    /* rows INSIDE the box only — the outer frame row must be free to run over pages */
+    table table tr { page-break-inside: avoid; break-inside: avoid; }
+  }
+</style>
 </head>
 <body style="margin:0;padding:24px 12px;background:#ffffff;">
 <table role="presentation" width="760" align="center" cellpadding="0" cellspacing="0" style="width:760px;max-width:100%;margin:0 auto;">
 
   ${brandMark({
+    logoSrc: seller?.logoSrc || null,
     phone: m.support.phone,
     phoneAlt: m.support.phoneAlt,
     email: m.support.email,

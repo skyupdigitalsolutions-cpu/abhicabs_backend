@@ -4,12 +4,45 @@
  * src/controllers/invoice.controller.js   — Day 8
  */
 
+const fs = require('fs');
+const path = require('path');
+
 const billing = require('../services/billing.service');
 const bookingService = require('../services/booking.service');
+const { prisma } = require('../config/prisma');
 const { asyncHandler, ApiError } = require('../utils/helpers');
 const { buildInvoiceHtml } = require('../services/invoiceTemplate');
+const {
+  buildPaymentReceiptHtml,
+  receiptNumber,
+} = require('../services/paymentReceiptTemplate');
 const gstService = require('../services/gst.service');
 const env = require('../config/env');
+
+/**
+ * The AbhiCabs logo as a data: URI, for DOWNLOADED documents (website, ERP,
+ * rider app). Embedded so the real logo always prints — offline, and whether
+ * or not LOGO_URL / PUBLIC_API_URL is set on the server (without them the
+ * documents fell back to a text wordmark). Read once, then cached.
+ *
+ * `undefined` means "not tried yet"; `null` means "tried and there is no
+ * logo", which is a real answer and must be cached too, or every request
+ * re-reads a file that is not there.
+ */
+let LOGO_DATA_URI;
+function logoDataUri() {
+  if (LOGO_DATA_URI !== undefined) return LOGO_DATA_URI;
+  try {
+    const file = path.join(__dirname, '..', 'assets', 'abhicabs-logo.png');
+    LOGO_DATA_URI = `data:image/png;base64,${fs.readFileSync(file).toString('base64')}`;
+  } catch (err) {
+    // Not fatal — brandMark falls back to LOGO_URL, then to a text wordmark.
+    // Logged once (this runs once) so a missing asset is not invisible.
+    console.warn('[documents] logo asset unreadable, using fallback:', err?.message);
+    LOGO_DATA_URI = null;
+  }
+  return LOGO_DATA_URI;
+}
 
 /* ---------------- admin ---------------- */
 
@@ -86,6 +119,7 @@ exports.myInvoiceHtml = asyncHandler(async (req, res) => {
     booking,
     customer: booking.customer?.user ?? null,
     seller: {
+      logoSrc: logoDataUri(),
       address: invoice.sellerAddress || gstConfig?.address || null,
       gstin: invoice.sellerGstin || gstConfig?.gstin || null,
       // Printed in the Company Details column. The invoice snapshot has no
@@ -148,6 +182,7 @@ exports.myConfirmationHtml = asyncHandler(async (req, res) => {
      * good built-in — hence the || null on each, never an empty string.
      */
     seller: {
+      logoSrc: logoDataUri(),
       phone: env.company?.phone || null,
       phoneAlt: env.company?.phoneAlt || null,
       email: env.company?.supportEmail || env.mail?.replyTo || null,
@@ -162,5 +197,85 @@ exports.myConfirmationHtml = asyncHandler(async (req, res) => {
       fileName: `AbhiCabs-Booking-${booking.bookingNumber}.pdf`,
       bookingNumber: booking.bookingNumber,
     },
+  });
+});
+
+/**
+ * GET /bookings/:id/receipt/html
+ *
+ * The PAYMENT RECEIPT as HTML — what a rider downloads right after paying,
+ * before the trip has happened and so before any tax invoice exists.
+ *
+ * Built only from the Payment rows the gateway confirmed. 404 NO_PAYMENT when
+ * nothing has been received yet, so the website never offers an empty receipt.
+ * Ownership: the same findById gate as the confirmation and the invoice.
+ */
+exports.myReceiptHtml = asyncHandler(async (req, res) => {
+  const booking = await bookingService.findById(req.params.id, req.user); // ownership gate
+
+  const payments = await prisma.payment.findMany({
+    where: { bookingId: booking.id, status: { in: ['CAPTURED', 'PARTIALLY_PAID', 'REFUNDED'] } },
+    select: {
+      id: true, amount: true, status: true, method: true, provider: true,
+      providerPaymentId: true, purpose: true, paidAt: true, createdAt: true,
+    },
+    orderBy: { createdAt: 'asc' },
+  });
+
+  if (!payments.some((p) => p.status === 'CAPTURED' || p.status === 'PARTIALLY_PAID')) {
+    throw ApiError.notFound('No payment has been received for this booking yet', 'NO_PAYMENT');
+  }
+
+  /*
+   * Which GSTIN heads the receipt is decided by the PICKUP STATE, the same way
+   * billing.service decides it for the invoice. pickupState is not in
+   * BOOKING_SELECT (it is a billing field, not a rider-facing one), so it
+   * takes its own read.
+   *
+   * Both lookups fall back rather than fail — a receipt for money already
+   * taken must not 500 because a GST row is missing — but neither is silent.
+   * A bare .catch(() => null) here meant a lookup that was failing for a real
+   * reason resolved the GSTIN from the wrong state with nothing in the logs.
+   */
+  let pickupState = null;
+  try {
+    const extra = await prisma.booking.findUnique({
+      where: { id: booking.id },
+      select: { pickupState: true },
+    });
+    pickupState = extra?.pickupState ?? null;
+  } catch (err) {
+    console.warn('[receipt] could not read pickupState for', booking.bookingNumber, err?.message);
+  }
+
+  let gstConfig = null;
+  try {
+    gstConfig = await gstService.resolveConfig(pickupState || booking.city?.state || null);
+  } catch (err) {
+    console.warn('[receipt] GST config lookup failed for', booking.bookingNumber, err?.message);
+  }
+
+  const html = buildPaymentReceiptHtml({
+    booking,
+    payments,
+    name: booking.customer?.user?.name || booking.guestName || null,
+    seller: {
+      logoSrc: logoDataUri(),
+      legalName: gstConfig?.legalName || null,
+      address: gstConfig?.address || null,
+      gstin: gstConfig?.gstin || null,
+      phone: env.company?.phone || null,
+      phoneAlt: env.company?.phoneAlt || null,
+      email: env.company?.supportEmail || env.mail?.replyTo || null,
+      website: env.company?.website || null,
+    },
+  });
+
+  // One number per booking, stable across downloads — see receiptNumber.
+  const number = receiptNumber(booking.bookingNumber);
+
+  res.json({
+    success: true,
+    data: { html, fileName: `AbhiCabs-Receipt-${number}.pdf`, receiptNumber: number },
   });
 });

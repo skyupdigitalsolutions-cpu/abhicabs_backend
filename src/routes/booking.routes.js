@@ -110,6 +110,16 @@ router.get(
   invoiceCtrl.myConfirmationHtml
 );
 
+/**
+ * The payment receipt as HTML — available as soon as a payment is captured,
+ * before the trip (and so before the tax invoice) exists.
+ */
+router.get(
+  '/:id/receipt/html',
+  validate({ params: ls.idParamSchema }),
+  invoiceCtrl.myReceiptHtml
+);
+
 /* ---------------- cancellation ---------------- */
 
 /**
