@@ -141,7 +141,27 @@ const STATUS_FLOW = Object.freeze({
   PENDING:   ['CONFIRMED', 'CANCELLED', 'EXPIRED'],
   CONFIRMED: ['ALLOCATED', 'CANCELLED'],
   ALLOCATED: ['EN_ROUTE', 'CANCELLED'],
-  EN_ROUTE:  ['ONGOING', 'CANCELLED'],
+  /*
+   * REACHED — the driver is AT THE PICKUP — is a real status. It is in the
+   * BookingStatus enum, lifecycle.service has a transition for it, and the
+   * driver app sets it with POST /driver/bookings/:id/reached. It was missing
+   * from this table, and because availableActions() and explainRejection()
+   * both read STATUS_FLOW rather than the transition table, the consequences
+   * landed on the driver:
+   *
+   *   - EN_ROUTE listed only ONGOING, so "Arrived at pickup" was never offered
+   *     as an available action;
+   *   - REACHED had no key here at all, so a booking in it read as TERMINAL
+   *     (nextStatuses: [], isTerminal: true, isActive: false) and the Start
+   *     Trip button vanished the moment the driver marked arrival;
+   *   - explainRejection told a driver whose start failed "A REACHED booking
+   *     cannot change status", which is untrue — start is allowed from there.
+   *
+   * This table must mirror lifecycle.service TRANSITIONS. Change one, change
+   * the other.
+   */
+  EN_ROUTE:  ['REACHED', 'ONGOING', 'CANCELLED'],
+  REACHED:   ['ONGOING'],            // at the pickup; see cancellation.service
   ONGOING:   ['ARRIVED'],            // a trip in progress cannot be cancelled
   ARRIVED:   ['COMPLETED'],          // at destination; awaiting payment, then finalise
   COMPLETED: [],                     // terminal
@@ -149,8 +169,16 @@ const STATUS_FLOW = Object.freeze({
   EXPIRED:   [],                     // terminal
 });
 
-/** Statuses that still occupy a vehicle or await action. */
-const ACTIVE_STATUSES = ['PENDING', 'CONFIRMED', 'ALLOCATED', 'EN_ROUTE', 'ONGOING', 'ARRIVED'];
+/**
+ * Statuses that still occupy a vehicle or await action.
+ *
+ * REACHED belongs here for the same reason it belongs above: a driver waiting
+ * at the pickup is holding a car. Without it, availableActions() reported
+ * isActive: false for a trip that had not even started.
+ */
+const ACTIVE_STATUSES = [
+  'PENDING', 'CONFIRMED', 'ALLOCATED', 'EN_ROUTE', 'REACHED', 'ONGOING', 'ARRIVED',
+];
 
 const SORTABLE = ['createdAt', 'pickupAt', 'estimatedFare', 'status'];
 

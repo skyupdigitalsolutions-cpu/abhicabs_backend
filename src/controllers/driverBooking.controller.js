@@ -15,8 +15,10 @@
  *
  * LIFECYCLE:
  *   POST /:id/en-route  ALLOCATED -> EN_ROUTE
- *   POST /:id/reached   EN_ROUTE  -> REACHED (issues customer OTP)
- *   POST /:id/start     REACHED   -> ONGOING (OTP + start odometer photo & reading)
+ *   POST /:id/reached   ALLOCATED|EN_ROUTE -> REACHED
+ *   POST /:id/start     ALLOCATED|EN_ROUTE|REACHED -> ONGOING (OTP + start
+ *                                   odometer photo & reading)
+ *   POST /:id/arrived   ONGOING   -> ARRIVED (at the destination)
  *   POST /:id/complete  ARRIVED   -> COMPLETED (end odometer required; invoice +
  *                                   ledger + release vehicle)
  *   POST /:id/odometer  ONGOING|ARRIVED — end odometer photo & reading, no status change
@@ -92,6 +94,43 @@ async function assertDriverOnBooking(bookingId, driverUserId) {
     throw ApiError.forbidden('You are not assigned to this trip', 'NOT_YOUR_TRIP');
   }
   return allocation;
+}
+
+/**
+ * Take an ALLOCATED booking en route, so the driver's own actions are not
+ * blocked waiting for ops.
+ *
+ * THE BUG THIS FIXES. lifecycle.TRANSITIONS reaches REACHED only from
+ * EN_ROUTE, and ONGOING only from EN_ROUTE or REACHED. A freshly dispatched
+ * booking sits at ALLOCATED, so a driver tapping "Arrived" or "Start trip" hit
+ * a conditional UPDATE that matched zero rows:
+ *
+ *     A ALLOCATED booking can only move to EN_ROUTE or CANCELLED
+ *
+ * Nothing in the driver app was calling POST /:id/en-route, and the only other
+ * door is PATCH /admin/bookings/:id/en-route behind DISPATCH_MANAGE — which is
+ * why every pickup was waiting on an admin.
+ *
+ * The transition table is deliberately NOT widened. EN_ROUTE is a real event:
+ * it is what flips the rider's screen to "driver on the way" and starts the
+ * ETA, and collapsing it would quietly delete that signal. Instead the driver's
+ * own action takes the step for him — a driver who has arrived at the pickup
+ * has self-evidently been on the way — and the audit trail keeps both rows,
+ * the automatic one tagged via: 'driver-auto'.
+ *
+ * Returns the status the booking is in afterwards. A no-op for every other
+ * status; the caller's own guard still decides whether its action is legal.
+ */
+async function ensureEnRoute(bookingId, actor, reqMeta) {
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: { status: true },
+  });
+  if (!booking) throw ApiError.notFound('Booking not found');
+  if (booking.status !== 'ALLOCATED') return booking.status;
+
+  await lifecycleService.markEnRoute(bookingId, actor, { ...reqMeta, via: 'driver-auto' });
+  return 'EN_ROUTE';
 }
 
 /**
@@ -253,11 +292,20 @@ exports.enRoute = asyncHandler(async (req, res) => {
 
 /**
  * POST /driver/bookings/:bookingId/reached
- * EN_ROUTE -> REACHED. Stamps reached_at and issues the customer's start OTP.
+ * ALLOCATED|EN_ROUTE -> REACHED. Stamps reached_at and writes the pickup-arrival
+ * trip event.
+ *
+ * It does NOT issue the start OTP, whatever this comment used to say: the code
+ * is minted when the booking is created (booking.service -> tripOtp.issue) and
+ * shown on the rider's own trip screen. Nothing about starting a trip depends
+ * on this route having been called.
  */
 exports.recordReached = asyncHandler(async (req, res) => {
   const { bookingId } = req.params;
   await assertDriverOnBooking(bookingId, req.user.id);
+
+  // A booking still at ALLOCATED is taken en route first — see ensureEnRoute.
+  await ensureEnRoute(bookingId, req.user, meta(req));
 
   let lat = null;
   let lng = null;
@@ -288,7 +336,8 @@ exports.recordReached = asyncHandler(async (req, res) => {
  *
  *   1. driver is on this trip            no upload for someone else's trip
  *   2. photo and reading are present     instant, no I/O
- *   3. booking is in a startable status  one read
+ *   3. booking is in a startable status  one read (ALLOCATED is taken en
+ *                                        route here rather than refused)
  *   4. reading >= vehicle's odometer     one read
  *   5. OTP                               a wrong code must not leave an
  *                                        orphaned photo in Cloudinary on
@@ -319,14 +368,15 @@ exports.startTrip = asyncHandler(async (req, res) => {
     );
   }
 
-  const booking = await prisma.booking.findUnique({
-    where: { id: bookingId },
-    select: { status: true },
-  });
-  if (!booking) throw ApiError.notFound('Booking not found');
-  if (!['EN_ROUTE', 'REACHED'].includes(booking.status)) {
+  /*
+   * Takes an ALLOCATED booking en route first, so a driver who starts the trip
+   * without ever tapping "On the way" is not sent to ops. Returns the status
+   * the booking is actually in, which is what the guard below reads.
+   */
+  const status = await ensureEnRoute(bookingId, req.user, meta(req));
+  if (!['EN_ROUTE', 'REACHED'].includes(status)) {
     throw ApiError.conflict(
-      `A ${booking.status} trip cannot be started`,
+      `A ${status} trip cannot be started`,
       'INVALID_STATUS_TRANSITION',
     );
   }
@@ -371,6 +421,69 @@ exports.startTrip = asyncHandler(async (req, res) => {
   }
 
   res.json({ success: true, message: 'Trip started', data: { booking: started } });
+});
+
+/**
+ * POST /driver/bookings/:bookingId/arrived
+ * ONGOING -> ARRIVED. The driver is at the DESTINATION (not the pickup — that
+ * is /reached).
+ *
+ * THIS ROUTE DID NOT EXIST, and COMPLETED is reachable only from ARRIVED. So a
+ * driver who finished a trip had no way to say so. ARRIVED had exactly two
+ * sources:
+ *
+ *   - the GPS geofence in location.controller, which needs the app to send
+ *     bookingId on every ping, needs real drop coordinates, and needs the fix
+ *     to land inside GPS_ARRIVE_RADIUS_M (80 m by default); and
+ *   - PATCH /admin/bookings/:id/arrive, behind DISPATCH_MANAGE.
+ *
+ * When the geofence did not fire — no permission, poor signal, a drop pin a
+ * street away — the driver was stuck at the kerb ringing ops. The geofence is
+ * kept; this is the manual fallback it always needed.
+ *
+ * A double tap answers with the current state rather than a 409: pressing the
+ * button twice at the end of a trip is not an error worth showing a driver.
+ */
+exports.arrive = asyncHandler(async (req, res) => {
+  const { bookingId } = req.params;
+  await assertDriverOnBooking(bookingId, req.user.id);
+
+  const current = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: { status: true, arrivedAt: true },
+  });
+  if (!current) throw ApiError.notFound('Booking not found');
+
+  if (current.status === 'ARRIVED') {
+    return res.json({
+      success: true,
+      message: 'Already marked as arrived',
+      data: { bookingId, status: 'ARRIVED', arrivedAt: current.arrivedAt },
+    });
+  }
+
+  /*
+   * The driver's last known fix, recorded with the transition. Best effort for
+   * the same reason as /reached: a refused location permission must never stop
+   * a driver reporting that the trip is over.
+   */
+  let lat = null;
+  let lng = null;
+  try {
+    const pos = await locationService.driverLocation(req.user.id);
+    if (pos && Number.isFinite(pos.lat) && Number.isFinite(pos.lng)) {
+      lat = pos.lat;
+      lng = pos.lng;
+    }
+  } catch (_e) { /* ignore */ }
+
+  const booking = await lifecycleService.markArrived(bookingId, req.user, meta(req), { lat, lng });
+
+  res.json({
+    success: true,
+    message: 'Arrived at destination',
+    data: { bookingId, status: booking.status, arrivedAt: booking.arrivedAt },
+  });
 });
 
 /**

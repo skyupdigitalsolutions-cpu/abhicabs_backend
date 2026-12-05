@@ -27,6 +27,50 @@ function broadcastPosition(driverId, bookingId, body) {
   }
 }
 
+/**
+ * How close two points have to be before they count as the same place.
+ *
+ * 150 m, not zero: pickup and drop pins dropped at opposite ends of one
+ * apartment complex are the same place for this purpose, and a quote pipeline
+ * that copies one coordinate to the other will not always copy it exactly.
+ */
+const SAME_POINT_M = 150;
+
+/**
+ * Can the drop geofence decide this trip's arrival?
+ *
+ * A LOCAL RENTAL HAS NO DESTINATION. quote.service stores drop = pickup for
+ * HOURLY so the rest of the system has coordinates to work with (see the
+ * comment on assertDistinctEndpoints there). Left alone, the geofence below
+ * then fires on the FIRST PING AFTER THE TRIP STARTS — the driver is still at
+ * the rider's door, which is also the recorded "drop" — and an eight-hour
+ * rental is ARRIVED, and the rider asked to pay, within seconds of setting off.
+ *
+ * So: never for HOURLY, and never when the drop is effectively the pickup
+ * whatever the trip type says. Those trips end when the driver says they end,
+ * via POST /driver/bookings/:id/arrived.
+ */
+function canAutoArrive(bkg) {
+  if (!bkg) return false;
+  if (bkg.tripType === 'HOURLY') return false;
+  if (bkg.dropLat == null || bkg.dropLng == null) return false;
+  if (bkg.pickupLat == null || bkg.pickupLng == null) return false;
+
+  try {
+    const apartM =
+      geo.haversineKm(
+        Number(bkg.pickupLat),
+        Number(bkg.pickupLng),
+        Number(bkg.dropLat),
+        Number(bkg.dropLng),
+      ) * 1000;
+    return apartM > SAME_POINT_M;
+  } catch (_e) {
+    // A non-numeric coordinate means we cannot judge; leave it to the driver.
+    return false;
+  }
+}
+
 /* ------------------------------------------------------------------ *
  * Driver ping — the hot path. Redis only; no Postgres on the happy path.
  * ------------------------------------------------------------------ */
@@ -52,14 +96,23 @@ exports.ping = asyncHandler(async (req, res) => {
     checkpoint = await trip.onTripPing(bookingId, { lat, lng, speed, heading });
 
     // Auto-arrive: when an ONGOING trip's driver gets within ARRIVE_RADIUS of the
-    // drop, transition the booking to ARRIVED automatically — no manual /arrive.
+    // drop, transition the booking to ARRIVED automatically. The driver can
+    // also do it by hand (POST /driver/bookings/:id/arrived) for the trips this
+    // cannot judge — see canAutoArrive, which keeps rentals out of it.
     // Wrapped so a lifecycle hiccup never fails the ping itself.
     try {
       const bkg = await prisma.booking.findUnique({
         where: { id: bookingId },
-        select: { status: true, dropLat: true, dropLng: true },
+        select: {
+          status: true,
+          tripType: true,
+          pickupLat: true,
+          pickupLng: true,
+          dropLat: true,
+          dropLng: true,
+        },
       });
-      if (bkg && bkg.status === 'ONGOING') {
+      if (bkg && bkg.status === 'ONGOING' && canAutoArrive(bkg)) {
         const metres =
           geo.haversineKm(lat, lng, Number(bkg.dropLat), Number(bkg.dropLng)) * 1000;
         const ARRIVE_RADIUS_M = Number(process.env.GPS_ARRIVE_RADIUS_M || 80);

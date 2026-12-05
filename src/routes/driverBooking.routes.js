@@ -50,14 +50,15 @@ router.post(
   ctrl.enRoute
 );
 
-// EN_ROUTE -> REACHED (issues the customer OTP)
+// ALLOCATED | EN_ROUTE -> REACHED. An ALLOCATED booking is taken en route by
+// the controller first, so the driver never needs ops to do it.
 router.post(
   '/:bookingId/reached',
   validate({ params: s.bookingIdParamSchema }),
   ctrl.recordReached
 );
 
-// REACHED -> ONGOING. multipart/form-data:
+// ALLOCATED | EN_ROUTE | REACHED -> ONGOING. multipart/form-data:
 //   fields { otp | startOtp, odometerKm, lat?, lng? }   file { photo }  — both required
 // uploadSingle runs BEFORE validate: multer is what fills req.body from a
 // multipart request, so validating first would see an empty body.
@@ -66,6 +67,19 @@ router.post(
   uploadSingle('photo'),
   validate({ params: s.bookingIdParamSchema, body: s.startTripSchema }),
   ctrl.startTrip
+);
+
+/*
+ * ONGOING -> ARRIVED. The driver is at the destination.
+ *
+ * Added because COMPLETED is reachable only from ARRIVED and the driver had no
+ * way to get there: ARRIVED was set by the GPS geofence or by ops alone, so a
+ * geofence that did not fire left the driver unable to finish the trip.
+ */
+router.post(
+  '/:bookingId/arrived',
+  validate({ params: s.bookingIdParamSchema }),
+  ctrl.arrive
 );
 
 // ARRIVED -> COMPLETED. multipart/form-data:
