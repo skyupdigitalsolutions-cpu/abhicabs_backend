@@ -196,7 +196,29 @@ function model({ booking = {}, name, seller }) {
   const meta = quote.meta || {};
   const snap = quote.configSnapshot || {};
 
-  const support = { ...SUPPORT, ...(seller || {}) };
+  /*
+   * Merge the caller's seller block over SUPPORT, but IGNORE null, undefined
+   * and '' rather than letting them through.
+   *
+   * This used to be a plain `{ ...SUPPORT, ...(seller || {}) }`, and a plain
+   * spread treats null as a VALUE: a caller passing `phone: null` did not fall
+   * back to the default, it erased it. invoice.controller.myConfirmationHtml
+   * builds its seller as `env.company?.phone || null`, and env.company.phone
+   * defaults to '' when COMPANY_PHONE is unset — so '' || null => null, and
+   * every support field on the DOWNLOADED confirmation came out blank while
+   * the emailed one (which passes no seller at all) kept the defaults.
+   *
+   * The visible result was a PDF with no Phone/Email/Website rows in Company
+   * Details and a footer reading "Questions? Call  ·  Email" with nothing
+   * between them, against an email that showed all of it.
+   *
+   * Only a real value overrides a default now, which is what every caller
+   * already assumed it did.
+   */
+  const support = { ...SUPPORT };
+  for (const [k, v] of Object.entries(seller || {})) {
+    if (v != null && v !== '') support[k] = v;
+  }
 
   // finalFare only exists once the trip is settled. At confirmation the number
   // is the frozen quote, and the copy has to say so.
@@ -693,7 +715,14 @@ function buildBookingConfirmationHtml({ booking, name, seller, brand = 'AbhiCabs
               )
               .join('')}
             <div style="font:400 10.5px/1.75 Arial,Helvetica,sans-serif;color:${MUTED};padding-top:10px;">
-              Questions? Call ${esc(m.support.phone)}${m.support.phoneAlt ? ` or ${esc(m.support.phoneAlt)}` : ''} &middot; Email ${esc(m.support.email)}
+              ${[
+                m.support.phone
+                  ? `Questions? Call ${esc(m.support.phone)}${m.support.phoneAlt ? ` or ${esc(m.support.phoneAlt)}` : ''}`
+                  : '',
+                m.support.email ? `Email ${esc(m.support.email)}` : '',
+              ]
+                .filter(Boolean)
+                .join(' &middot; ')}
             </div>
           </td>
         </tr>
