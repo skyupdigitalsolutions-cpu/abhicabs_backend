@@ -381,6 +381,28 @@
           { "label": "Interior", "url": "https://res.cloudinary.com/er18lysb/image/upload/v1791350266/benz-interior.webp" }
         ]
       }
+    ],
+        "kia-carnival": [
+      {
+        "id": "kia-carnival-limousine-plus-2025",
+        "name": "Kia Carnival Limousine Plus",
+        "year": 2025,
+        "colour": "White",
+        "seats": 7,
+        "transmission": "Automatic",
+        "fuel": "Diesel",
+        "description": "Chauffeur-driven luxury MPV with VIP second-row recliners and powered sliding doors. For airport VIP transfers, weddings and client travel where the car is part of the impression.",
+        "specs": [
+          "A/C",
+          "VIP recliners",
+          "4 bags"
+        ],
+        "images": [
+          { "label": "Side",     "url": "https://res.cloudinary.com/er18lysb/image/upload/v1796812837/kia_carnival.png" },
+          { "label": "front",     "url": "https://res.cloudinary.com/er18lysb/image/upload/v1792239298/Untitled_design_23_2.webp" },
+          { "label": "Interior", "url": "https://res.cloudinary.com/er18lysb/image/upload/v1791350266/benz-interior.webp" }
+        ]
+      }
     ]
   }
 }
