@@ -1319,8 +1319,40 @@ function assertWithinIndia(points) {
   }
 }
 
-async function assertPickupWithinServiceStates(pickupPoint) {
+/**
+ * @param {object|null} pickupPoint
+ * @param {object} [opts]
+ * @param {boolean} [opts.allowAnyPickupState]
+ *   TRUE for a booking being made BY STAFF. See the block below.
+ */
+async function assertPickupWithinServiceStates(pickupPoint, opts = {}) {
   if (!pickupPoint) return;
+
+  /*
+   * ---------------------------------------------------------------------
+   * STAFF BOOK PAN-INDIA. SELF-SERVICE DOES NOT.
+   * ---------------------------------------------------------------------
+   * The allowlist answers "where can a rider, unaided, expect us to have a
+   * car". That is a promise made to a stranger with no one to ask, so it has
+   * to be conservative: four states, and anything else becomes a booking
+   * request an admin triages.
+   *
+   * An admin is the person who triages it. They already know whether a car
+   * can be deadheaded to Jaipur, they are on the phone to the customer, and
+   * they have a fleet list open. Refusing them the booking they were about to
+   * take by hand does not prevent a bad trip — it just means the booking is
+   * written down somewhere this system cannot see.
+   *
+   * So the gate is skipped for staff, and ONLY for staff. A corporate account
+   * is not staff: it is a self-service customer with an invoice, and it gets
+   * the same four states and the same booking-request path as a retail rider.
+   *
+   * The flag is passed in rather than read from a global, because this module
+   * has no request context and should not acquire one. Every caller that can
+   * identify its actor sets it; everything else defaults to false, which is
+   * the restrictive answer.
+   */
+  if (opts.allowAnyPickupState) return;
 
   const check = await serviceArea.checkPlace(pickupPoint);
   if (check.ok) return;
@@ -1468,7 +1500,9 @@ async function getQuote(input) {
     ...stopPoints.map((p, i) => ({ label: `stop ${i + 1}`, point: p })),
   ]);
 
-  await assertPickupWithinServiceStates(pickupPoint);
+  await assertPickupWithinServiceStates(pickupPoint, {
+    allowAnyPickupState: input.allowAnyPickupState === true,
+  });
 
   /*
    * The radius SELECTS a city now, it does not gate the trip.
@@ -1915,7 +1949,9 @@ async function compareTripTypes(input) {
     { label: 'drop', point: dropPoint || null },
   ]);
 
-  await assertPickupWithinServiceStates(pickupPoint);
+  await assertPickupWithinServiceStates(pickupPoint, {
+    allowAnyPickupState: input.allowAnyPickupState === true,
+  });
 
   // Same rule as the single-class quote: nearest PRICED city prices it, the
   // state check decides whether we operate here at all. ONE_WAY is passed as
@@ -2081,7 +2117,9 @@ async function quoteAllClasses(input) {
     ...stopPoints.map((p, i) => ({ label: `stop ${i + 1}`, point: p })),
   ]);
 
-  await assertPickupWithinServiceStates(pickupPoint);
+  await assertPickupWithinServiceStates(pickupPoint, {
+    allowAnyPickupState: input.allowAnyPickupState === true,
+  });
 
   /*
    * Same rule as the single-class quote: the nearest city that can actually

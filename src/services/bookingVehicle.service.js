@@ -167,6 +167,21 @@ function quoteInputFor(booking, vehicleClass) {
     surge: Number(booking.surgeMultiplier) || 1,
     rentalPackageId: booking.rentalPackageId || null,
     rentalHours: booking.rentalHours || null,
+    /*
+     * THE SERVICE-STATE GATE IS NOT RE-RUN ON A REPRICE.
+     *
+     * This booking already EXISTS. Its pickup was judged acceptable when it
+     * was created — by the allowlist for a rider, or by the admin who took it
+     * for a pan-India booking — and changing which car goes is not an occasion
+     * to revisit that. Re-running the gate here would make an admin-created
+     * Jaipur pickup un-editable: the trip stays on the books, but swapping a
+     * Dzire for an Innova fails with OUTSIDE_SERVICE_STATES.
+     *
+     * Every entry point that reaches this function is admin-only (the vehicle
+     * change endpoints on adminBooking.routes), so this grants nothing a
+     * staff actor did not already have.
+     */
+    allowAnyPickupState: true,
   };
 }
 

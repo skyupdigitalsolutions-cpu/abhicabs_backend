@@ -334,31 +334,83 @@ async function geocode(address) {
   return result;
 }
 
+/**
+ * Reverse geocode a coordinate.
+ *
+ * ---------------------------------------------------------------------------
+ * A FAILURE IS NEVER CACHED. THIS IS THE WHOLE POINT OF THE FUNCTION.
+ * ---------------------------------------------------------------------------
+ * This used to wrap the provider call in cache.getOrSet and return a synthetic
+ * `provider: 'fallback'` row when the call threw. getOrSet caches whatever the
+ * loader returns, so that fallback — a row carrying the bare coordinates and
+ * NO state — was written under this coordinate's key for THIRTY DAYS.
+ *
+ * The consequence was not cosmetic, despite the old comment calling it that.
+ * quote.service.resolveLocation refuses to trust a fallback row (rightly), so
+ * the pickup's `state` stayed null; assertPickupWithinServiceStates then reads
+ * a null state as "not one of our states" and throws OUTSIDE_SERVICE_STATES.
+ * A single transient Google error therefore turned one coordinate into
+ * "We do not pick up from that area yet" for a month, with no state named in
+ * the message because there was no state to name, and no way for anyone to
+ * tell it apart from a genuine out-of-area pickup.
+ *
+ * So: a real answer is cached for the full 30 days, and a failure is returned
+ * to the caller but never written. The next request retries the provider.
+ *
+ * `state` is required before caching, not just a non-fallback provider. A
+ * response with no administrative_area_level_1 is just as useless to the
+ * service-area gate as a fallback row is, and caching it has the same effect.
+ *
+ * SINGLE-FLIGHT IS DELIBERATELY DROPPED HERE. getOrSet gives it for free but
+ * cannot express "cache this answer and not that one". Reverse lookups are not
+ * the hot path geocode() is — they fire once per quote per coordinate, behind
+ * a 30-day cache — so a brief thundering herd on a cold key costs less than a
+ * month of refusing valid pickups.
+ */
 async function reverseGeocode(lat, lng) {
   if (!geo.isValidCoordinate({ lat, lng })) {
     throw ApiError.badRequest('Invalid coordinates', 'INVALID_COORDINATES');
   }
 
-  return cache.getOrSet(
-    keys.reverse(lat, lng),
-    async () => {
-      try {
-        return await callProvider(() => getProvider().reverseGeocode(lat, lng), 'reverseGeocode');
-      } catch (err) {
-        // Reverse geocoding is cosmetic — a raw coordinate is an acceptable
-        // label. Never fail a request over it.
-        return {
-          lat: Number(lat),
-          lng: Number(lng),
-          formattedAddress: `${Number(lat).toFixed(5)}, ${Number(lng).toFixed(5)}`,
-          placeId: null,
-          provider: 'fallback',
-          estimated: true,
-        };
-      }
-    },
-    { ttl: TTL.GEOCODE, cacheNull: false }
-  );
+  const key = keys.reverse(lat, lng);
+
+  // `undefined` is a miss; `null` is a cached "does not exist", which this
+  // function never writes. Either way, ask the provider.
+  const cached = await cache.get(key);
+  if (cached !== undefined && cached !== null) return cached;
+
+  let result;
+  try {
+    result = await callProvider(() => getProvider().reverseGeocode(lat, lng), 'reverseGeocode');
+  } catch (err) {
+    /*
+     * Still never throws — a raw coordinate remains an acceptable LABEL, and
+     * failing a quote over a cosmetic lookup would be worse. What changed is
+     * that this row does not reach Redis, and it now says why it exists so the
+     * failure is visible in a log rather than silent.
+     */
+    console.warn(`[maps] reverseGeocode failed for ${lat},${lng}: ${err.message}`);
+    return {
+      lat: Number(lat),
+      lng: Number(lng),
+      formattedAddress: `${Number(lat).toFixed(5)}, ${Number(lng).toFixed(5)}`,
+      placeId: null,
+      provider: 'fallback',
+      estimated: true,
+      fallbackReason: err.message,
+    };
+  }
+
+  if (result && result.provider !== 'fallback' && result.state) {
+    await cache.set(key, result, TTL.GEOCODE);
+  } else if (result) {
+    console.warn(
+      `[maps] reverseGeocode for ${lat},${lng} returned no state ` +
+      `(provider=${result.provider}) — not cached`,
+    );
+  }
+
+  return result;
 }
 
 /**

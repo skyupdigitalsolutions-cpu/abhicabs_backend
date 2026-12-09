@@ -29,6 +29,7 @@ const quoteService = require('./quote.service');
 const customerService = require('./customer.service');
 const corporateService = require('./corporate.service');
 const permissionService = require('./permission.service');
+const { isStaffActor } = require('../lib/accountRoles');
 const audit = require('./audit.service');
 const funnel = require('./funnel.service');
 const discountService = require('./discount.service');
@@ -462,6 +463,20 @@ async function create(input, actor, meta = {}, opts = {}) {
       rentalHours: input.rentalHours || null,
       // Only the WhatsApp bot sends this (the HTTP schema does not accept it): keep the trip type the customer chose.
       keepTripType: input.keepTripType === true,
+      /*
+       * PAN-INDIA PICKUPS FOR STAFF.
+       *
+       * From the ACTOR, never from `input`, which is request body. The
+       * service-state allowlist is what turns an unservable pickup into a
+       * booking request for a rider; an admin taking the booking by phone has
+       * already made that judgement themselves and needs to be able to write
+       * it down here rather than on paper.
+       *
+       * Corporate accounts are deliberately NOT staff. They book themselves,
+       * so they get the four states and the booking-request path like any
+       * other self-service customer.
+       */
+      allowAnyPickupState: isStaffActor(actor),
     });
 
     /**

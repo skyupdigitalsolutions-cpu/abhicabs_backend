@@ -6,6 +6,7 @@
 
 const quote = require('../services/quote.service');
 const customerService = require('../services/customer.service');
+const { isStaffActor } = require('../lib/accountRoles');
 const fare = require('../services/fare.service');
 const maps = require('../services/maps.service');
 const { prisma } = require('../config/prisma');
@@ -22,13 +23,28 @@ exports.estimate = asyncHandler(async (req, res) => {
    * who is then billed GST on the invoice they never saw it on.
    */
   const accountType = await customerService.accountTypeFor(req.user?.id);
-  const data = await quote.getQuote({ ...req.body, accountType });
+  /*
+   * PAN-INDIA PICKUPS FOR STAFF, the four service states for everyone else.
+   *
+   * From the SESSION, like accountType above and for the same reason: a flag
+   * that widens where a booking may start must never be settable from the
+   * request body, or any client could send it.
+   *
+   * isStaffActor reads baseRole first, so a driver browsing as a rider — whose
+   * effective role requireAuth has rewritten to 'USER' — correctly does NOT
+   * get the bypass. Corporate accounts are self-service too and keep the gate.
+   */
+  const allowAnyPickupState = isStaffActor(req.user);
+  const data = await quote.getQuote({ ...req.body, accountType, allowAnyPickupState });
   res.json({ success: true, data });
 });
 
 /** POST /fares/compare — the same trip priced one-way AND round trip. */
 exports.compare = asyncHandler(async (req, res) => {
-  const data = await quote.compareTripTypes(req.body);
+  const data = await quote.compareTripTypes({
+    ...req.body,
+    allowAnyPickupState: isStaffActor(req.user),
+  });
   res.json({ success: true, data });
 });
 
@@ -44,7 +60,9 @@ exports.options = asyncHandler(async (req, res) => {
    * Absent or unknown reads as retail, which is the untaxed case.
    */
   const accountType = await customerService.accountTypeFor(req.user?.id);
-  const data = await quote.quoteAllClasses({ ...req.body, accountType });
+  // Session-derived, never from the body — see the note in estimate above.
+  const allowAnyPickupState = isStaffActor(req.user);
+  const data = await quote.quoteAllClasses({ ...req.body, accountType, allowAnyPickupState });
   res.json({ success: true, data });
 });
 
