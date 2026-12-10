@@ -67,7 +67,7 @@ const areaRadius = require('./areaRadius.service');
  * Decimal(4,2) percentage are all far inside the range a double represents
  * exactly.
  */
-const DECIMALS = ['centreLat', 'centreLng', 'welfareFeePct'];
+const DECIMALS = ['centreLat', 'centreLng', 'welfareFeePct', 'garageLat', 'garageLng'];
 
 function serialise(row) {
   if (!row) return null;
@@ -403,6 +403,7 @@ async function create(input, actor, meta = {}) {
       ...(fields.languages !== undefined ? { languages: fields.languages } : {}),
       ...(fields.welfareFeePct !== undefined ? { welfareFeePct: fields.welfareFeePct } : {}),
       ...(fields.isActive !== undefined ? { isActive: fields.isActive } : {}),
+      ...(await resolveGarage(fields)),
     },
   });
 
@@ -434,9 +435,33 @@ async function create(input, actor, meta = {}) {
   };
 }
 
+/**
+ * The garage fields of a create/update, resolved. An address without
+ * coordinates is geocoded; an empty address clears the garage.
+ * Returns {} when the input does not touch the garage.
+ */
+async function resolveGarage(input) {
+  if (input.garageAddress === undefined && input.garageLat === undefined && input.garageLng === undefined) return {};
+  const address = input.garageAddress == null ? '' : String(input.garageAddress).trim();
+  if (!address) return { garageAddress: null, garageLat: null, garageLng: null };
+  let lat = input.garageLat;
+  let lng = input.garageLng;
+  if (lat == null || lng == null) {
+    const maps = require('./maps.service');
+    const g = await maps.geocode(address);
+    lat = g?.lat ?? g?.location?.lat;
+    lng = g?.lng ?? g?.location?.lng;
+    if (lat == null || lng == null) {
+      throw ApiError.badRequest('Could not find that garage address on the map — pick it from the suggestions', 'GARAGE_NOT_FOUND');
+    }
+  }
+  return { garageAddress: address, garageLat: Number(lat), garageLng: Number(lng) };
+}
+
 async function update(id, input, actor, meta = {}) {
   const before = await prisma.city.findUnique({ where: { id: Number(id) } });
   if (!before) throw ApiError.notFound('City not found', 'CITY_NOT_FOUND');
+  const garage = await resolveGarage(input);
 
   // Both radii and both coordinates are checked against the MERGED row, not
   // the patch. Raising localRadiusKm alone is only valid against the radiusKm
@@ -468,6 +493,7 @@ async function update(id, input, actor, meta = {}) {
       ...(input.languages !== undefined ? { languages: input.languages } : {}),
       ...(input.welfareFeePct !== undefined ? { welfareFeePct: input.welfareFeePct } : {}),
       ...(input.isActive !== undefined ? { isActive: input.isActive } : {}),
+      ...garage,
     },
   });
 

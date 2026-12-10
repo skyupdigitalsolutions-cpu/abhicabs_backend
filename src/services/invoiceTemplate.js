@@ -1,4 +1,5 @@
 'use strict';
+const { kmBasisInfo } = require('./kmBasis');
 
 /**
  * src/services/invoiceTemplate.js
@@ -312,6 +313,7 @@ function kmLimitLine(booking = {}) {
   if (!Number.isFinite(km) || km <= 0) return null;
 
   const rounded = Math.round(km);
+  if (booking.fareBasis?.kmBasis === 'GARAGE_TO_GARAGE') return `${rounded} km Garage to Garage`;
   return booking.tripType === 'ROUND_TRIP'
     ? `${rounded} km Pick-up to Pick-up`
     : `${rounded} km Pick-up to Drop`;
@@ -881,12 +883,13 @@ function buildInvoiceHtml({ invoice, booking, customer, seller }) {
         ? 'Pay after the ride'
         : 'Online (payment pending)';
 
+  const kmb = kmBasisInfo(booking);
   const description = [
     tripLabel ? `${tripLabel} cab service` : 'Cab service',
     booking?.pickupAddress && booking?.dropAddress
       ? `from ${booking.pickupAddress} to ${booking.dropAddress}`
       : null,
-    booking?.distanceKm ? `(${Math.round(booking.distanceKm)} km)` : null,
+    booking?.distanceKm ? `(${Math.round(booking.distanceKm)} km${kmb ? `, ${kmb.label.toLowerCase()}` : ''})` : null,
   ]
     .filter(Boolean)
     .join(' ');
@@ -1083,6 +1086,9 @@ function buildInvoiceHtml({ invoice, booking, customer, seller }) {
                     : ''
               }
               ${kmLimit ? kv('Km Limit:', esc(kmLimit)) : ''}
+              ${kmb ? kv('Km Basis:', esc(kmb.label)) : ''}
+              ${kmb ? kv('Km Counted:', esc(kmb.detail)) : ''}
+              ${kmb?.garageAddress ? kv('Garage:', esc(kmb.garageAddress)) : ''}
             </table>
           </td>
         </tr>

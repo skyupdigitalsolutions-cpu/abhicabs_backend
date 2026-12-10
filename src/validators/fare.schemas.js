@@ -61,6 +61,12 @@ const baseQuote = {
    * refused at booking for having too many stops.
    */
   stops: z.array(location).max(10).optional(),
+  /*
+   * How km are counted. GARAGE_TO_GARAGE adds the run from the city's garage
+   * to the pickup and from the drop back to the garage (quote.service
+   * garageLegs). Omitted = POINT_TO_POINT, as every booking was before.
+   */
+  kmBasis: z.enum(['POINT_TO_POINT', 'GARAGE_TO_GARAGE']).optional(),
   pickupAt: z.string().datetime({ offset: true }).or(z.string().min(10)),
   returnAt: z.string().datetime({ offset: true }).or(z.string().min(10)).optional().nullable(),
   waitingMinutes: z.coerce.number().int().min(0).max(10080).default(0),

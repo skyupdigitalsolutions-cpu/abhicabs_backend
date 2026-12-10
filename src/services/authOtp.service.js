@@ -61,6 +61,84 @@ const smsService = require('./sms.service');
 const tokens = require('../utils/tokens');
 const { prisma } = require('../config/prisma');
 const { ApiError, publicUser } = require('../utils/helpers');
+const crypto = require('node:crypto');
+const bcrypt = require('bcryptjs');
+
+/* ------------------------------------------------------------------ *
+ * Guest bookings → the rider's own account
+ *
+ * A website guest checkout books under a throwaway account (guest.service.js)
+ * whose token lasts 15 minutes. After that the guest's own booking link said
+ * "Booking not found", and there was no way back to it.
+ *
+ * The way back is signing in with the mobile number the booking was made
+ * with. The SMS code is what proves the person owns that number, so:
+ *   - requestOtp: a number with NO account but WITH guest bookings gets a
+ *     phone-first account (the same shape as phone signup) so a code can be
+ *     sent — instead of "please register first";
+ *   - verifyAndLogin: once the code checks out, every guest booking made with
+ *     that number moves onto the account.
+ * Nothing moves before the code is verified, and only bookings whose owner is
+ * a guest account (customers.is_guest) — a signed-in customer who booked for
+ * someone else keeps their booking even though guest_phone is that person's.
+ * ------------------------------------------------------------------ */
+
+async function guestBookingsForMobile(mobile) {
+  if (!mobile) return [];
+  return prisma.$queryRaw`
+    SELECT b.id, b.customer_id AS "customerId", b.guest_name AS "guestName"
+    FROM bookings b
+    JOIN customers c ON c.user_id = b.customer_id
+    WHERE c.is_guest = true
+      AND b.guest_phone IS NOT NULL
+      AND right(regexp_replace(b.guest_phone, '[^0-9]', '', 'g'), 10) = ${mobile}
+    ORDER BY b.created_at DESC
+    LIMIT 500
+  `;
+}
+
+async function createPhoneAccountForGuest(mobile, name) {
+  try {
+    return await prisma.$transaction(async (tx) => {
+      const user = await tx.user.create({
+        data: {
+          name: String(name || '').trim().slice(0, 120) || 'Customer',
+          email: `phone_${mobile}@placeholder.local`,
+          phone: mobile,
+          password: await bcrypt.hash(crypto.randomBytes(48).toString('hex'), 10),
+          role: 'USER',
+        },
+      });
+      await tx.customer.create({ data: { userId: user.id } });
+      return user;
+    });
+  } catch (err) {
+    if (err?.code === 'P2002') return null; // raced another request; treated as not registered
+    throw err;
+  }
+}
+
+async function claimGuestBookings(user) {
+  const mobile = smsService.indianMobile(user.phone);
+  const rows = await guestBookingsForMobile(mobile);
+  if (!rows.length) return 0;
+
+  const ids = rows.map((r) => r.id);
+  const guestIds = [...new Set(rows.map((r) => r.customerId))];
+
+  await prisma.$transaction([
+    // The booking's customer_id references customers.user_id.
+    prisma.customer.upsert({ where: { userId: user.id }, create: { userId: user.id }, update: {} }),
+    prisma.booking.updateMany({ where: { id: { in: ids } }, data: { customerId: user.id } }),
+    prisma.tripReview.updateMany({ where: { bookingId: { in: ids } }, data: { customerId: user.id } }),
+    prisma.discountRedemption.updateMany({ where: { bookingId: { in: ids } }, data: { customerId: user.id } }),
+    prisma.invoice.updateMany({
+      where: { customerId: { in: guestIds }, lines: { some: { bookingId: { in: ids } } } },
+      data: { customerId: user.id },
+    }),
+  ]);
+  return ids.length;
+}
 
 /* ------------------------------------------------------------------ *
  * App Review / demo login bypass
@@ -220,7 +298,16 @@ async function findAccount({ phone, email } = {}) {
  */
 async function requestOtp({ phone, email, audience } = {}) {
   const byPhone = Boolean(phone);
-  const existing = await findAccount({ phone, email });
+  let existing = await findAccount({ phone, email });
+
+  // A website guest with bookings on this number but no account yet: give
+  // them a phone-first account so they can sign in and see those bookings.
+  // Nothing is attached to it until the code is verified (verifyAndLogin).
+  if (!existing && byPhone && audience !== 'DRIVER') {
+    const mobile = smsService.indianMobile(phone);
+    const guestRows = await guestBookingsForMobile(mobile);
+    if (guestRows.length) existing = await createPhoneAccountForGuest(mobile, guestRows[0].guestName);
+  }
 
   if (!existing) {
     throw ApiError.notFound(
@@ -323,6 +410,16 @@ async function verifyAndLogin({ phone, email, code, audience }, meta = {}) {
   // be able to collect a driver session on the second.
   await assertAudience(user, audience);
 
+  // The code proves this person owns the number: bring their website guest
+  // bookings onto the account. Never blocks the sign-in if it fails.
+  if (byPhoneLogin(phone) && audience !== 'DRIVER' && user.role === 'USER') {
+    try {
+      await claimGuestBookings(user);
+    } catch (err) {
+      console.error('[authOtp] claiming guest bookings failed:', err?.message || err);
+    }
+  }
+
   const accessToken = tokens.signAccessToken({ userId: user.id, role: user.role });
   const refreshToken = tokens.signRefreshToken({ userId: user.id });
 
@@ -339,4 +436,6 @@ async function verifyAndLogin({ phone, email, code, audience }, meta = {}) {
   return { user: publicUser(user), accessToken, refreshToken };
 }
 
-module.exports = { requestOtp, verifyAndLogin, findAccountByPhone };
+function byPhoneLogin(phone) { return Boolean(phone); }
+
+module.exports = { requestOtp, verifyAndLogin, findAccountByPhone, claimGuestBookings };

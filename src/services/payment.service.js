@@ -768,7 +768,119 @@ async function collectCash(bookingId, actor, meta = {}) {
   return response;
 }
 
+/* ------------------------------------------------------------------ *
+ * Payments taken directly (recorded by staff)
+ * ------------------------------------------------------------------ */
+
+/**
+ * Money the business received OUTSIDE the app — cash at the office, a UPI
+ * transfer to the company number, NEFT, a POS card swipe — recorded by staff
+ * so the booking's paid / balance figures, the ledger, the payment receipt
+ * and the customer's "Payment received" notification all reflect it.
+ *
+ * It goes through applyCapture, the same step a Razorpay capture takes, so
+ * there is one way money lands on a booking. Partial amounts are fine and can
+ * be recorded repeatedly; more than the balance due is refused (a refund or a
+ * fare edit is the right tool then).
+ *
+ * The row is marked reconciled on the spot: staff took the money themselves,
+ * so it must not show up in the cash-handover queue as cash a driver owes.
+ */
+const MANUAL_METHODS = Object.freeze(['CASH', 'UPI', 'NETBANKING', 'CARD']);
+const MANUAL_METHOD_LABEL = { CASH: 'cash', UPI: 'UPI', NETBANKING: 'bank transfer', CARD: 'card' };
+
+async function recordManualPayment(bookingId, input, actor, meta = {}) {
+  const method = String(input.method || '').toUpperCase();
+  if (!MANUAL_METHODS.includes(method)) {
+    throw ApiError.badRequest('Payment mode must be cash, UPI, bank transfer or card', 'INVALID_METHOD');
+  }
+  const amount = M.round2(input.amount);
+  if (!(Number(amount) > 0)) throw ApiError.badRequest('Enter an amount greater than zero', 'INVALID_AMOUNT');
+
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: {
+      id: true, status: true, bookingNumber: true, customerId: true,
+      advancePaid: true, finalFare: true, estimatedFare: true,
+      guestName: true, guestPhone: true,
+    },
+  });
+  if (!booking) throw ApiError.notFound('Booking not found');
+  if (['ATTEMPTED', 'CANCELLED'].includes(booking.status)) {
+    throw ApiError.conflict(`A payment cannot be recorded on a ${booking.status.toLowerCase()} booking`, 'NOT_PAYABLE');
+  }
+
+  const total = M.round2(booking.finalFare != null ? booking.finalFare : booking.estimatedFare);
+  const due = M.round2(M.max(M.sub(M.dec(total), M.dec(booking.advancePaid)), M.dec(0)));
+  if (Number(due) <= 0.009) throw ApiError.conflict('Nothing is due on this booking', 'NOTHING_DUE');
+  if (Number(amount) > Number(due) + 0.009) {
+    throw ApiError.badRequest(`That is more than the ₹${due.toFixed(2)} still due on this booking`, 'AMOUNT_EXCEEDS_DUE');
+  }
+
+  // Before the trip has run it is an advance; afterwards it settles the balance.
+  const afterTrip = ['ARRIVED', 'COMPLETED'].includes(booking.status);
+  const nothingPaidYet = Number(booking.advancePaid || 0) <= 0.009;
+  const purpose = afterTrip
+    ? PAYMENT_PURPOSE.BALANCE
+    : nothingPaidYet && Number(amount) >= Number(total) - 0.009
+      ? PAYMENT_PURPOSE.FULL
+      : PAYMENT_PURPOSE.ADVANCE;
+
+  const paidAt = input.paidAt ? new Date(input.paidAt) : new Date();
+  const reference = input.reference ? String(input.reference).trim().slice(0, 120) : null;
+  const note = input.note ? String(input.note).trim().slice(0, 500) : null;
+
+  const result = await prisma.$transaction(async (tx) => {
+    const payment = await tx.payment.create({
+      data: {
+        bookingId,
+        provider: 'manual',
+        // Unique per row: (provider, providerOrderId) is a unique index.
+        providerOrderId: `manual_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
+        providerPaymentId: reference,
+        amount: amount.toFixed(2),
+        currency: 'INR',
+        method,
+        status: PAYMENT_STATUS.CAPTURED,
+        purpose,
+        collectionType: 'MANUAL',
+        payerName: booking.guestName || null,
+        payerPhone: booking.guestPhone || null,
+        description: note,
+        paidAt,
+        rawResponse: { manual: true, recordedBy: actor?.id || null, method, reference, note },
+        reconciledAt: new Date(),
+        reconciledBy: actor?.id || null,
+        reconcileNote: 'Taken directly and recorded by staff',
+      },
+      select: { id: true, bookingId: true, provider: true, amount: true, purpose: true, collectionType: true, payerName: true, payerPhone: true, description: true },
+    });
+    // providerPaymentId = the row id, so two payments that share a bank
+    // reference still get their own ledger entry.
+    const captured = await applyCapture(tx, payment, { amount, providerPaymentId: payment.id });
+    await audit.record(tx, {
+      actor,
+      action: 'PAYMENT_RECORDED',
+      entityType: 'booking',
+      entityId: bookingId,
+      after: { paymentId: payment.id, amount: amount.toFixed(2), method, reference, note, purpose },
+      meta,
+    });
+    return { payment, captured };
+  });
+
+  if (result.captured) publishCaptureEvents([result.captured]);
+
+  return {
+    payment: { ...result.payment, method, reference, note, paidAt: paidAt.toISOString(), status: PAYMENT_STATUS.CAPTURED },
+    balanceDue: result.captured ? result.captured.balanceDue : M.toStr(M.sub(due, amount)),
+    message: `₹${amount.toFixed(2)} received by ${MANUAL_METHOD_LABEL[method]} recorded on ${booking.bookingNumber}`,
+  };
+}
+
 module.exports = {
+  recordManualPayment,
+  MANUAL_METHODS,
   createOrder,
   applyGatewayEvent,
   publishCaptureEvents,

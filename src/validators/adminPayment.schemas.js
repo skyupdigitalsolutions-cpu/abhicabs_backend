@@ -204,6 +204,18 @@ const createRefundSchema = z.object({
 });
 
 const bookingIdParamSchema = z.object({ bookingId: uuid });
+
+/**
+ * POST /admin/payments/bookings/:bookingId/manual — money taken directly.
+ * NETBANKING is shown as "Bank transfer" in the ERP.
+ */
+const manualPaymentSchema = z.object({
+  amount: z.coerce.number().positive().max(10000000),
+  method: z.enum(['CASH', 'UPI', 'NETBANKING', 'CARD']),
+  reference: z.string().trim().max(120).optional().nullable(),
+  note: z.string().trim().max(500).optional().nullable(),
+  paidAt: z.string().datetime({ offset: true }).optional().nullable(),
+});
 const paymentIdParamSchema = z.object({ id: uuid });
 
 module.exports = {
@@ -221,5 +233,6 @@ module.exports = {
   reconcileSchema,
   createRefundSchema,
   bookingIdParamSchema,
+  manualPaymentSchema,
   paymentIdParamSchema,
 };

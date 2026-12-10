@@ -50,6 +50,14 @@ const radiusKm = z.coerce.number().int().min(1).max(500);
  */
 const localRadiusKm = z.coerce.number().int().min(1).max(200);
 
+/*
+ * The city's garage, for garage-to-garage bookings. The ERP sends the address
+ * with coordinates from Places; an address alone is geocoded by the service.
+ * null clears it (garage-to-garage then refused for this city).
+ */
+const garageAddress = z.string().trim().max(255).nullable();
+const garageCoord = (lo, hi) => z.coerce.number().min(lo).max(hi).nullable();
+
 /**
  * Karnataka's gig-worker welfare levy, as a percentage. Decimal(4,2).
  *
@@ -95,6 +103,9 @@ const createSchema = z
     centreLng: longitude.optional(),
     radiusKm: radiusKm.optional(),
     localRadiusKm: localRadiusKm.optional(),
+    garageAddress: garageAddress.optional(),
+    garageLat: garageCoord(-90, 90).optional(),
+    garageLng: garageCoord(-180, 180).optional(),
 
   timezone: timezone.optional(),
   languages: languages.optional(),
@@ -133,6 +144,9 @@ const updateSchema = z
     centreLng: longitude.optional(),
     radiusKm: radiusKm.optional(),
     localRadiusKm: localRadiusKm.optional(),
+    garageAddress: garageAddress.optional(),
+    garageLat: garageCoord(-90, 90).optional(),
+    garageLng: garageCoord(-180, 180).optional(),
 
     timezone: timezone.optional(),
     languages: languages.optional(),

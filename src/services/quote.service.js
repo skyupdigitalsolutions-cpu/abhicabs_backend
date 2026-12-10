@@ -1394,6 +1394,67 @@ async function assertPickupWithinServiceStates(pickupPoint, opts = {}) {
  *   returnAt ISO   (round trip)
  *   waitingMinutes, surge
  */
+/* ------------------------------------------------------------------ *
+ * Garage to garage
+ *
+ * POINT_TO_POINT (the default) charges the trip itself: pickup → stops →
+ * drop (twice for a round trip). GARAGE_TO_GARAGE also charges the empty
+ * running the car does to get there and back: the city's garage → pickup,
+ * and drop → garage (pickup → garage for a round trip, which ends where it
+ * started). Both quote paths add these km BEFORE pricing, so the fare list
+ * and the booking cannot disagree, and the legs are returned so the ticket
+ * and invoice can say exactly where every km came from.
+ * ------------------------------------------------------------------ */
+const KM_BASIS = Object.freeze({ POINT_TO_POINT: 'POINT_TO_POINT', GARAGE_TO_GARAGE: 'GARAGE_TO_GARAGE' });
+
+async function legKm(from, to) {
+  try {
+    const r = await maps.getDistance(from, to);
+    return { km: Number(r.distanceKm) || 0, min: Number(r.durationMin) || 0 };
+  } catch (err) {
+    // A pickup at the garage itself is 0 km, not an error.
+    if (err && err.code === 'SAME_LOCATION') return { km: 0, min: 0 };
+    throw err;
+  }
+}
+
+async function garageLegs({ kmBasis, city, tripType, pickupPoint, dropPoint }) {
+  if (kmBasis !== KM_BASIS.GARAGE_TO_GARAGE) {
+    return { kmBasis: KM_BASIS.POINT_TO_POINT, extraKm: 0, extraMin: 0, garage: null };
+  }
+  if (tripType === 'HOURLY') {
+    throw ApiError.badRequest(
+      'Garage to garage is for one-way, round-trip and airport bookings. A local rental package already counts from the garage.',
+      'GARAGE_NOT_FOR_RENTAL'
+    );
+  }
+  const lat = city?.garageLat != null ? Number(city.garageLat) : null;
+  const lng = city?.garageLng != null ? Number(city.garageLng) : null;
+  if (lat == null || lng == null || !Number.isFinite(lat) || !Number.isFinite(lng)) {
+    throw ApiError.badRequest(
+      `No garage address is set for ${city?.name || 'this city'}. Add it in Cities, or book point to point.`,
+      'GARAGE_NOT_SET'
+    );
+  }
+  const garagePoint = { lat, lng };
+  const endPoint = tripType === 'ROUND_TRIP' || !dropPoint ? pickupPoint : dropPoint;
+  const [out, back] = await Promise.all([legKm(garagePoint, pickupPoint), legKm(endPoint, garagePoint)]);
+  const r2 = (n) => Math.round(n * 100) / 100;
+  return {
+    kmBasis: KM_BASIS.GARAGE_TO_GARAGE,
+    extraKm: r2(out.km + back.km),
+    extraMin: Math.round(out.min + back.min),
+    garage: {
+      address: city.garageAddress || null,
+      lat, lng,
+      toPickupKm: r2(out.km),
+      // "drop" for one way / airport, "pickup" for a round trip.
+      backFrom: tripType === 'ROUND_TRIP' ? 'pickup' : 'drop',
+      backToGarageKm: r2(back.km),
+    },
+  };
+}
+
 async function getQuote(input) {
   const {
     cityId,
@@ -1408,6 +1469,7 @@ async function getQuote(input) {
     surge = 1,
     rentalPackageId = null,
     rentalHours = null,
+    kmBasis = 'POINT_TO_POINT',
     /*
      * FROM THE SESSION, never from the request body — see the note in
      * fare.controller.options. It decides whether GST is charged, so a client
@@ -1603,8 +1665,11 @@ async function getQuote(input) {
   // A round trip covers the route twice. The engine expects the TOTAL. A round
   // trip that switched to local no longer has two legs, so it is excluded.
   const doubled = effectiveTripType === 'ROUND_TRIP';
-  const distanceKm = doubled ? route.distanceKm * 2 : route.distanceKm;
-  const durationMin = doubled ? route.durationMin * 2 : route.durationMin;
+  // Garage-to-garage adds the run from the garage and back (0 for point to point).
+  const legs = await garageLegs({ kmBasis, city, tripType: effectiveTripType, pickupPoint, dropPoint });
+  const tripKm = doubled ? route.distanceKm * 2 : route.distanceKm;
+  const distanceKm = Math.round((tripKm + legs.extraKm) * 100) / 100;
+  const durationMin = (doubled ? route.durationMin * 2 : route.durationMin) + legs.extraMin;
 
   /* -- 3. rate card + pure computation -- */
 
@@ -1896,6 +1961,11 @@ async function getQuote(input) {
       oneWayKm: route.distanceKm,
       totalKm: distanceKm,
       durationMin,
+      // How the km above were counted — see garageLegs.
+      kmBasis: legs.kmBasis,
+      tripKm: Math.round(tripKm * 100) / 100,
+      garageKm: legs.extraKm,
+      garage: legs.garage,
     },
     routing: {
       provider: route.provider,
@@ -2295,6 +2365,12 @@ async function quoteAllClasses(input) {
   // HOURLY and AIRPORT use the one-way distance (the engine adds their own
   // package/surcharge logic on top).
   const multiplier = effectiveTripType === 'ROUND_TRIP' ? 2 : 1;
+  // Garage-to-garage: the run from the garage and back, priced into every class.
+  const legs = await garageLegs({
+    kmBasis: input.kmBasis || 'POINT_TO_POINT', city, tripType: effectiveTripType, pickupPoint, dropPoint,
+  });
+  const pricedKm = Math.round((route.distanceKm * multiplier + legs.extraKm) * 100) / 100;
+  const pricedMin = route.durationMin * multiplier + legs.extraMin;
 
   // HOURLY with a fixed package: load the package PER vehicle class, since each
   // class has its own package fares. Done once up front to avoid N queries.
@@ -2359,8 +2435,8 @@ async function quoteAllClasses(input) {
         ...fare.computeFare(
           {
             tripType: input.tripType,
-            distanceKm: route.distanceKm * multiplier,
-            durationMin: route.durationMin * multiplier,
+            distanceKm: pricedKm,
+            durationMin: pricedMin,
             pickupAt: input.pickupAt,
             returnAt: normalisedReturnAt,
             waitingMinutes: input.waitingMinutes || 0,
@@ -2502,8 +2578,12 @@ async function quoteAllClasses(input) {
       switchedCity: operating.switched,
       pricedFallback: operating.pricedFallback,
       oneWayKm: route.distanceKm,
-      totalKm: route.distanceKm * multiplier,
-      durationMin: route.durationMin * multiplier,
+      totalKm: pricedKm,
+      durationMin: pricedMin,
+      kmBasis: legs.kmBasis,
+      tripKm: Math.round(route.distanceKm * multiplier * 100) / 100,
+      garageKm: legs.extraKm,
+      garage: legs.garage,
       pickup: pickupPoint,
       drop: dropPoint,
     },
@@ -2571,6 +2651,8 @@ async function listRentalPackages({ cityId, vehicleClass = null }) {
 }
 
 module.exports = {
+  KM_BASIS,
+  garageLegs,
   getQuote,
   compareTripTypes,
   quoteAllClasses,

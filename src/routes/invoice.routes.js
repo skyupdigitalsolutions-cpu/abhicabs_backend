@@ -41,6 +41,20 @@ router.get(
   ctrl.ledgerForBooking
 );
 
+/**
+ * POST /admin/invoices/booking/:bookingId/generate
+ * Issues the tax invoice for a COMPLETED trip if completion did not already
+ * (it normally does). Returns the existing invoice when there is one — never
+ * a second number for the same booking. Refused before completion: the final
+ * fare is only known once the trip has run.
+ */
+router.post(
+  '/booking/:bookingId/generate',
+  requirePermission('PAYMENT_MANAGE'),
+  validate({ params: s.bookingIdParamSchema }),
+  ctrl.generateForBooking
+);
+
 router.get(
   '/booking/:bookingId',
   requirePermission('PAYMENT_VIEW'),

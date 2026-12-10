@@ -84,6 +84,37 @@ router.use('/admin/fare-configs', apiLimiter, require('./fareConfig.routes'));
 // fell through every mount to the 404 handler.
 router.use('/admin/cities', apiLimiter, require('./city.routes'));
 
+/*
+ * PUBLIC, read-only list of the cities we serve — GET /api/v1/cities.
+ *
+ * The website (src/api/cities.js) loads this to resolve a pickup to its city
+ * and to know each city's limits. It had no public endpoint — only the staff
+ * /admin/cities above — so every page load logged a 404 and the website fell
+ * back to its bundled list, which goes stale the moment a city is added in the
+ * ERP. Active cities only, no admin fields. Cached for five minutes.
+ */
+let PUBLIC_CITIES = { at: 0, rows: null };
+router.get('/cities', apiLimiter, async (req, res, next) => {
+  try {
+    if (!PUBLIC_CITIES.rows || Date.now() - PUBLIC_CITIES.at > 5 * 60 * 1000) {
+      const { prisma } = require('../config/prisma');
+      const rows = await prisma.city.findMany({
+        where: { isActive: true },
+        select: { id: true, name: true, state: true, centreLat: true, centreLng: true, radiusKm: true, localRadiusKm: true },
+        orderBy: { name: 'asc' },
+      });
+      PUBLIC_CITIES = {
+        at: Date.now(),
+        rows: rows.map((c) => ({ ...c, centreLat: Number(c.centreLat), centreLng: Number(c.centreLng), isActive: true })),
+      };
+    }
+    res.set('Cache-Control', 'public, max-age=300');
+    res.json({ success: true, data: { cities: PUBLIC_CITIES.rows, total: PUBLIC_CITIES.rows.length } });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // Area tiers and surge percentages. Same permission as rate cards — both
 // change what a customer pays.
 router.use('/admin/surge', apiLimiter, require('./surge.routes'));

@@ -160,6 +160,8 @@ function quoteInputFor(booking, vehicleClass) {
       })),
     pickupAt: new Date(booking.pickupAt).toISOString(),
     returnAt: booking.returnAt ? new Date(booking.returnAt).toISOString() : null,
+    // A garage-to-garage booking stays garage to garage on a new class.
+    kmBasis: booking.fareBasis?.kmBasis === 'GARAGE_TO_GARAGE' ? 'GARAGE_TO_GARAGE' : 'POINT_TO_POINT',
     // Waiting is not charged by the fare engine; kept explicit so the two
     // call sites read the same.
     waitingMinutes: 0,
@@ -536,6 +538,11 @@ async function changeVehicleClass(bookingId, payload, actor, meta = {}) {
           // billing scales its lines to the stored total either way.
           components: quote ? quote.quote : (previousBasis.components || null),
           routing: quote ? quote.routing : (previousBasis.routing || null),
+          // Keep the km basis and garage legs on the ticket after a class change.
+          kmBasis: quote?.trip?.kmBasis || previousBasis.kmBasis || 'POINT_TO_POINT',
+          tripKm: quote?.trip?.tripKm ?? previousBasis.tripKm ?? null,
+          garageKm: quote?.trip?.garageKm ?? previousBasis.garageKm ?? 0,
+          garage: quote?.trip?.garage || previousBasis.garage || null,
           fareMode,
           ...(manualFare
             ? { manualFare: { mode: fareMode, total, quotedTotal, by: actor?.id || null, reason: payload.reason || null } }

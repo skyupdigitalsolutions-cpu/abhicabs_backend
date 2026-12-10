@@ -294,6 +294,13 @@ model City {
   // Karnataka gig-worker welfare levy (1–5%). Varies by state, so it lives here.
   welfareFeePct Decimal @default(0) @map("welfare_fee_pct") @db.Decimal(4, 2)
 
+  /// The city's garage — where its cars start and end. A GARAGE_TO_GARAGE
+  /// booking is charged from here to the pickup and from the drop back here,
+  /// on top of the trip itself. Null = garage-to-garage not offered here yet.
+  garageAddress String?  @map("garage_address") @db.VarChar(255)
+  garageLat     Decimal? @map("garage_lat") @db.Decimal(10, 7)
+  garageLng     Decimal? @map("garage_lng") @db.Decimal(10, 7)
+
   isActive  Boolean  @default(true) @map("is_active")
   createdAt DateTime @default(now()) @map("created_at")
 

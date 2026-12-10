@@ -461,6 +461,7 @@ async function create(input, actor, meta = {}, opts = {}) {
       // RENTAL_TERMS_REQUIRED.
       rentalPackageId: input.rentalPackageId || null,
       rentalHours: input.rentalHours || null,
+      kmBasis: input.kmBasis || 'POINT_TO_POINT',
       // Only the WhatsApp bot sends this (the HTTP schema does not accept it): keep the trip type the customer chose.
       keepTripType: input.keepTripType === true,
       /*
@@ -663,6 +664,12 @@ async function create(input, actor, meta = {}, opts = {}) {
             total,
             components: quote.quote,
             routing: quote.routing,
+            // How the km were counted, and for garage to garage where the
+            // extra km came from — the ticket and invoice print this.
+            kmBasis: quote.trip.kmBasis || 'POINT_TO_POINT',
+            tripKm: quote.trip.tripKm ?? null,
+            garageKm: quote.trip.garageKm || 0,
+            garage: quote.trip.garage || null,
             billing: { billTo: billing.billTo, invoiceType: billing.invoiceType },
             paymentSplit: { advanceDue: advanceDue.toString(), balanceDue: balanceDue.toString() },
             // `total` above is NET of this. grossTotal is what the rate card

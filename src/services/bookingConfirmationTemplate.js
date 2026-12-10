@@ -1,4 +1,5 @@
 'use strict';
+const { kmBasisInfo } = require('./kmBasis');
 
 /**
  * src/services/bookingConfirmationTemplate.js
@@ -246,6 +247,8 @@ function model({ booking = {}, name, seller }) {
 
   /* ---- booking rows ---- */
 
+  const kmb = kmBasisInfo(booking);
+
   const bookingRows = [
     ['Booking ID', booking.bookingNumber],
     ['Trip Type', TRIP_TYPE_LABEL[booking.tripType] || booking.tripType],
@@ -255,6 +258,9 @@ function model({ booking = {}, name, seller }) {
     ['Pickup Time', istDateTime(booking.pickupAt)],
     booking.returnAt ? ['Return Date', istDate(booking.returnAt)] : null,
     booking.distanceKm != null ? ['Distance', `${booking.distanceKm} km`] : null,
+    kmb ? ['Km Basis', kmb.label] : null,
+    kmb ? ['Km Counted', kmb.detail] : null,
+    kmb?.garageAddress ? ['Garage', kmb.garageAddress] : null,
     meta.packageLabel ? ['Package', meta.packageLabel] : null,
     ['Car Type', classLabel(booking.vehicleClass)],
     booking.guestName ? ['Traveller', booking.guestName] : null,

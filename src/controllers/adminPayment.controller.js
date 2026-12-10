@@ -90,6 +90,20 @@ exports.createStandaloneQr = asyncHandler(async (req, res) => {
  * ------------------------------------------------------------------ */
 
 /** GET /admin/payments/bookings/:bookingId/collections */
+/** POST /admin/payments/bookings/:bookingId/manual — record a payment taken directly. */
+exports.recordManual = asyncHandler(async (req, res) => {
+  const paymentService = require('../services/payment.service');
+  const data = await paymentService.recordManualPayment(req.params.bookingId, req.body, req.user, meta(req));
+  res.status(201).json({ success: true, message: data.message, data });
+});
+
+/** GET /admin/payments/bookings/:bookingId/payments — every payment on the booking, oldest first. */
+exports.listBookingPayments = asyncHandler(async (req, res) => {
+  const paymentService = require('../services/payment.service');
+  const items = await paymentService.listForBooking(req.params.bookingId);
+  res.json({ success: true, data: { items } });
+});
+
 exports.listCollections = asyncHandler(async (req, res) => {
   const items = await collection.listForBooking(req.params.bookingId);
   res.json({ success: true, data: { items } });

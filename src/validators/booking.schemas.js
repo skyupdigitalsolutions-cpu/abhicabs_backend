@@ -47,6 +47,12 @@ const createBookingSchema = z
     // enforced by the refine below.
     drop: location.optional().nullable(),
     stops: z.array(location).max(10).optional(),
+    /*
+     * How km are counted. GARAGE_TO_GARAGE adds the run from the city's garage
+     * to the pickup and from the drop back to the garage (quote.service
+     * garageLegs). Omitted = POINT_TO_POINT, as every booking was before.
+     */
+    kmBasis: z.enum(['POINT_TO_POINT', 'GARAGE_TO_GARAGE']).optional(),
 
     pickupAt: z.string().datetime({ message: 'pickupAt must be an ISO datetime' }),
     /**

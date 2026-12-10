@@ -104,6 +104,27 @@ router.post(
   ctrl.createQr
 );
 
+/**
+ * POST /admin/payments/bookings/:bookingId/manual
+ * Money taken directly (cash, UPI, bank transfer, card) — partial or full.
+ * Idempotent on the Idempotency-Key header, so a double click records once.
+ */
+router.post(
+  '/bookings/:bookingId/manual',
+  requirePermission('PAYMENT_MANAGE'),
+  idempotent('POST /admin/payments/bookings/:bookingId/manual'),
+  validate({ params: s.bookingIdParamSchema, body: s.manualPaymentSchema }),
+  ctrl.recordManual
+);
+
+/** GET /admin/payments/bookings/:bookingId/payments — the booking's payment history. */
+router.get(
+  '/bookings/:bookingId/payments',
+  requirePermission('PAYMENT_VIEW'),
+  validate({ params: s.bookingIdParamSchema }),
+  ctrl.listBookingPayments
+);
+
 /** Read-only, so the lighter permission is right here. */
 router.get(
   '/bookings/:bookingId/collections',

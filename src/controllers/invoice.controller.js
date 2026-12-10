@@ -67,6 +67,35 @@ exports.getForBooking = asyncHandler(async (req, res) => {
   res.json({ success: true, data: { invoice } });
 });
 
+/**
+ * POST /admin/invoices/booking/:bookingId/generate — the ERP's "Generate
+ * Invoice" on a COMPLETED trip that has none (completion normally issues it).
+ * finaliseBooking returns the existing invoice if there is one, so this can
+ * never issue a second number for the same booking.
+ */
+exports.generateForBooking = asyncHandler(async (req, res) => {
+  const booking = await prisma.booking.findUnique({
+    where: { id: req.params.bookingId },
+    select: { id: true, status: true, bookingNumber: true },
+  });
+  if (!booking) throw ApiError.notFound('Booking not found');
+  if (booking.status !== 'COMPLETED') {
+    throw ApiError.conflict(
+      'The invoice can be generated once the trip is completed. Until then, download the ticket or the payment receipt.',
+      'NOT_COMPLETED'
+    );
+  }
+  const meta = { ip: req.ip, userAgent: req.get('user-agent') || null, source: 'admin' };
+  const result = await prisma.$transaction((tx) => billing.finaliseBooking(tx, booking.id, req.user, meta));
+  res.status(result.reused ? 200 : 201).json({
+    success: true,
+    message: result.reused
+      ? `Invoice ${result.invoice.invoiceNumber} already exists for ${booking.bookingNumber}`
+      : `Invoice ${result.invoice.invoiceNumber} generated for ${booking.bookingNumber}`,
+    data: { invoice: result.invoice, reused: result.reused },
+  });
+});
+
 exports.ledgerForBooking = asyncHandler(async (req, res) => {
   const [ledger, balance] = await Promise.all([
     billing.listLedgerForBooking(req.params.bookingId),

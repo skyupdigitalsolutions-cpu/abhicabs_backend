@@ -1,4 +1,5 @@
 'use strict';
+const { kmBasisInfo } = require('./kmBasis');
 
 /**
  * src/services/paymentReceiptTemplate.js
@@ -139,13 +140,14 @@ function buildPaymentReceiptHtml({ booking = {}, payments = [], name, seller = {
   const tripRows = [
     ['Booking No:', booking.bookingNumber],
     ['Trip Type:', TRIP_TYPE_LABEL[booking.tripType] || booking.tripType],
+    kmBasisInfo(booking) ? ['Km Basis:', kmBasisInfo(booking).label] : null,
     // classLabel, shared with the confirmation and the invoice — this line used
     // to title-case the raw catalogue key and print "Swift-dzire-cng".
     ['Vehicle:', classLabel(booking.vehicleClass)],
     ['Pickup:', booking.pickupAddress],
     ['Drop:', booking.dropAddress],
     ['Pickup Time:', booking.pickupAt ? dmyTime(booking.pickupAt) : null],
-  ].filter((r) => r[1]);
+  ].filter((r) => r && r[1]);
 
   const companyRows = [
     ['Company Name:', seller.legalName || brand],
