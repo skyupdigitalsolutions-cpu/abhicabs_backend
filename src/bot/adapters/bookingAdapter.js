@@ -47,12 +47,49 @@ async function createBooking({ idempotencyKey, customerId, cityId, passenger = {
   });
   if (prior) return { booking: await toBotBooking(prior), created: false };
 
-  const created = await bookingService.create(payload, actor, { source: 'whatsapp-bot' });
-  const row = await prisma.booking.update({
-    where: { id: created.id },
-    data: { meta: { source: 'whatsapp-bot', botKey: `${idempotencyKey}#${Date.now()}`, passengerCount: passenger.passengerCount || null, passengerEmail: passenger.email || null } },
-  });
-  return { booking: await toBotBooking(row), created: true };
+  // 1) Create the booking. If this throws, log the REAL reason (the customer only sees a generic message).
+  let created;
+  try {
+    created = await bookingService.create(payload, actor, { source: 'whatsapp-bot' });
+  } catch (err) {
+    console.error('[bot-booking] create FAILED', JSON.stringify({
+      code: err && err.code, message: err && err.message, details: err && err.details,
+      tripType, vehicleClass: vehicleId, cityId: payload.cityId, paymentMode: payload.paymentMode,
+      pickupAt: payload.pickupAt, returnAt: payload.returnAt || null, rentalHours: payload.rentalHours || null,
+      hasPickup: !!payload.pickup, hasDrop: !!payload.drop, stops: stops.length,
+    }));
+    if (err && err.stack) console.error(String(err.stack).split('\n').slice(0, 8).join('\n'));
+    throw err;
+  }
+
+  // 2) The booking now EXISTS. Nothing below may make the customer think it failed (that would also lead to duplicate bookings).
+  let row = null;
+  try {
+    row = await prisma.booking.update({
+      where: { id: created.id },
+      data: { meta: { source: 'whatsapp-bot', botKey: `${idempotencyKey}#${Date.now()}`, passengerCount: passenger.passengerCount || null, passengerEmail: passenger.email || null } },
+    });
+  } catch (err) {
+    console.error(`[bot-booking] booking ${created.bookingNumber} was created but its bot tag could not be saved: ${err.message}`);
+  }
+  try {
+    return { booking: await toBotBooking(row || created), created: true };
+  } catch (err) {
+    console.error(`[bot-booking] booking ${created.bookingNumber} was created but could not be read back: ${err.message}`);
+    const total = Number(created.estimatedFare);
+    return {
+      created: true,
+      booking: {
+        id: created.id, _id: created.id, bookingNumber: created.bookingNumber, channel: 'WHATSAPP', customerId,
+        passenger: { name: passenger.name || null, phone: guestPhone || null, passengerCount: passenger.passengerCount || null },
+        tripType, pickup: { address: created.pickupAddress }, drop: { address: created.dropAddress, stops: [] },
+        pickupAt: created.pickupAt, returnAt: created.returnAt || null, rentalHours: created.rentalHours || null,
+        vehicle: { vehicleId, name: String(vehicleId || ''), category: null },
+        fare: { total, amountPaid: 0, amountDue: total, paymentMode: paymentMode === 'PAY_LATER' ? 'PAY_LATER' : paymentMode, currency: 'INR' },
+        status: 'PAYMENT_PENDING', awaitingConfirmation: false, siteStatus: 'PENDING', driver: null, cancellation: null,
+      },
+    };
+  }
 }
 
 const getBookingById = async (id) => toBotBooking(await prisma.booking.findUnique({ where: { id } }));
